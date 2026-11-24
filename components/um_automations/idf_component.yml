@@ -25,6 +25,9 @@ dependencies:
   um_trust:
     path: ../um_trust
     version: "*"
+  um_nvs:
+    path: ../um_nvs
+    version: "*"
 
 description: UMNI automations component
 license: MIT

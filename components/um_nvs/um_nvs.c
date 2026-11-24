@@ -1294,3 +1294,28 @@ esp_err_t um_nvs_set_socket_port(uint16_t port)
 {
     return um_nvs_write_u16(UM_NVS_KEY_SOCKET_PORT, port);
 }
+
+/* Automations: отсутствующий ключ означает "автоматизации включены" */
+esp_err_t um_nvs_get_automations_disabled(bool *disabled)
+{
+    if (disabled == NULL)
+        return ESP_ERR_INVALID_ARG;
+
+    int8_t value = UM_NVS_DEFAULT_AUTOMATIONS_DISABLED;
+    esp_err_t err = um_nvs_read_i8(UM_NVS_KEY_AUTOMATIONS_DISABLED, &value);
+    if (err == ESP_ERR_NVS_NOT_FOUND)
+    {
+        *disabled = (UM_NVS_DEFAULT_AUTOMATIONS_DISABLED == 1);
+        return ESP_OK;
+    }
+    if (err != ESP_OK)
+        return err;
+
+    *disabled = (value == 1);
+    return ESP_OK;
+}
+
+esp_err_t um_nvs_set_automations_disabled(bool disabled)
+{
+    return um_nvs_write_i8(UM_NVS_KEY_AUTOMATIONS_DISABLED, disabled ? 1 : 0);
+}

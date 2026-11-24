@@ -12,6 +12,7 @@
 #include "freertos/semphr.h"
 
 #include "um_storage.h"
+#include "um_nvs.h"
 #include "um_events.h"
 #include "um_capabilities.h"
 #include "um_trust.h"
@@ -51,6 +52,7 @@ static bool s_rule_state[UM_AUTOMATIONS_MAX_RULES];
 static SemaphoreHandle_t s_lock = NULL;
 static QueueHandle_t s_peer_action_q = NULL;
 static volatile bool s_network_up = false;
+static bool s_enabled = true;
 
 typedef struct
 {
@@ -288,17 +290,27 @@ static esp_err_t parse_condition(cJSON *if_obj, um_automation_condition_t *out)
         return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
 
-    cJSON *any = cJSON_GetObjectItem(if_obj, "any");
-    cJSON *all = cJSON_GetObjectItem(if_obj, "all");
-    if ((any != NULL) == (all != NULL))
+    cJSON *type = cJSON_GetObjectItem(if_obj, "type");
+    cJSON *arr = cJSON_GetObjectItem(if_obj, "rules");
+    if (!cJSON_IsString(type) || !cJSON_IsArray(arr))
     {
-        ESP_LOGW(TAG, "Condition must contain exactly one of 'any' or 'all' (old format skipped)");
+        if (cJSON_GetObjectItem(if_obj, "any") || cJSON_GetObjectItem(if_obj, "all"))
+            ESP_LOGW(TAG, "Old if.any/if.all format is no longer supported; use if.type + if.rules");
+        else
+            ESP_LOGW(TAG, "Condition must have string 'type' (any|all) and array 'rules'");
         return ESP_ERR_INVALID_ARG;
     }
 
-    cJSON *arr = any ? any : all;
-    if (!cJSON_IsArray(arr))
+    if (strcmp(type->valuestring, "any") == 0)
+        out->use_or = true;
+    else if (strcmp(type->valuestring, "all") == 0)
+        out->use_or = false;
+    else
+    {
+        ESP_LOGW(TAG, "Invalid condition type: %s (expected any|all)", type->valuestring);
         return ESP_ERR_INVALID_ARG;
+    }
+
     int n = cJSON_GetArraySize(arr);
     if (n < 1 || n > UM_AUTOMATIONS_MAX_TERMS)
     {
@@ -307,7 +319,6 @@ static esp_err_t parse_condition(cJSON *if_obj, um_automation_condition_t *out)
         return ESP_ERR_INVALID_ARG;
     }
 
-    out->use_or = (any != NULL);
     out->term_count = (uint8_t)n;
     for (int i = 0; i < n; i++)
     {
@@ -416,13 +427,15 @@ static cJSON *condition_to_json(const um_automation_condition_t *c)
     cJSON *obj = cJSON_CreateObject();
     if (!obj)
         return NULL;
+    cJSON_AddStringToObject(obj, "type", c->use_or ? "any" : "all");
+
     cJSON *arr = cJSON_CreateArray();
     if (!arr)
     {
         cJSON_Delete(obj);
         return NULL;
     }
-    cJSON_AddItemToObject(obj, c->use_or ? "any" : "all", arr);
+    cJSON_AddItemToObject(obj, "rules", arr);
 
     for (int i = 0; i < c->term_count; i++)
     {
@@ -567,6 +580,9 @@ static void report_peer_unavailable(const char *peer_id, uint32_t cap,
 
 static void dispatch_actions_locked(const um_automation_rule_t *rule, bool condition_true)
 {
+    if (!s_enabled)
+        return;
+
     const um_automation_action_t *actions = condition_true ? rule->then_actions : rule->else_actions;
     uint8_t count = condition_true ? rule->then_count : rule->else_count;
 
@@ -667,6 +683,9 @@ static bool update_terms_locked(uint8_t peer_idx, uint32_t cap,
 static void peer_action_task(void *arg)
 {
     (void)arg;
+    if (!s_enabled)
+        return;
+
     peer_action_t item;
 
     while (xQueueReceive(s_peer_action_q, &item, portMAX_DELAY) == pdTRUE)
@@ -801,6 +820,9 @@ static void poll_peer_sensors(void)
 static void peer_poll_task(void *arg)
 {
     (void)arg;
+    if (!s_enabled)
+        return;
+
     while (!s_network_up)
         vTaskDelay(pdMS_TO_TICKS(500));
 
@@ -819,6 +841,8 @@ static void automations_event_handler(void *arg, esp_event_base_t base, int32_t 
 {
     (void)arg;
     (void)base;
+    if (!s_enabled)
+        return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
         return;
 
@@ -910,7 +934,7 @@ static void load_rules_from_file(void)
         um_automation_rule_t rule;
         if (parse_rule(cJSON_GetArrayItem(root, i), &rule) != ESP_OK)
         {
-            ESP_LOGW(TAG, "Skipping invalid rule #%d (old format is not supported)", i);
+            ESP_LOGW(TAG, "Skipping invalid rule #%d (unsupported if format)", i);
             continue;
         }
         if (rule.id == 0)
@@ -924,18 +948,41 @@ static void load_rules_from_file(void)
     ESP_LOGI(TAG, "Loaded %d rules, %d peers", s_rule_count, s_peer_count);
 }
 
+bool um_automations_is_enabled(void)
+{
+    return s_enabled;
+}
+
 esp_err_t um_automations_init(void)
 {
+    bool disabled = false;
+    if (um_nvs_get_automations_disabled(&disabled) != ESP_OK)
+        disabled = false; // при ошибке NVS оставляем автоматизации включёнными
+    s_enabled = !disabled;
+
     s_lock = xSemaphoreCreateMutex();
-    s_peer_action_q = xQueueCreate(PEER_ACTION_QUEUE_SIZE, sizeof(peer_action_t));
-    if (!s_lock || !s_peer_action_q)
+    if (!s_lock)
     {
-        ESP_LOGE(TAG, "Failed to allocate synchronization primitives");
+        ESP_LOGE(TAG, "Failed to allocate mutex");
         return ESP_ERR_NO_MEM;
     }
 
     clear_all_state();
     load_rules_from_file();
+
+    if (!s_enabled)
+    {
+        ESP_LOGI(TAG, "Automations disabled by NVS flag autdis=%d: rules loaded for API only, "
+                      "subscriptions and tasks skipped", (int)disabled);
+        return ESP_OK;
+    }
+
+    s_peer_action_q = xQueueCreate(PEER_ACTION_QUEUE_SIZE, sizeof(peer_action_t));
+    if (!s_peer_action_q)
+    {
+        ESP_LOGE(TAG, "Failed to allocate peer action queue");
+        return ESP_ERR_NO_MEM;
+    }
 
     esp_err_t err = um_event_subscribe(UMNI_EVENT_SENSOR_CHANGED, automations_event_handler, NULL);
     if (err != ESP_OK)

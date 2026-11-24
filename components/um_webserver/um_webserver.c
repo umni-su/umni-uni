@@ -1495,6 +1495,22 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
 
 #endif
     }
+    else if (strcmp(setting->valuestring, "automations") == 0)
+    {
+        /* Централизованное управление: выключаем локальные автоматизации.
+         * Подписки и фоновые задачи создаются только при старте, поэтому
+         * изменение флага требует перезагрузки. */
+        cJSON *auto_en = cJSON_GetObjectItem(values, "en");
+        if (cJSON_IsBool(auto_en))
+            um_nvs_set_automations_disabled(!cJSON_IsTrue(auto_en));
+
+        cJSON *data = cJSON_CreateObject();
+        if (!data)
+            return ESP_ERR_NO_MEM;
+        cJSON_AddBoolToObject(data, "reboot_required", true);
+        *output = data;
+        return ESP_OK;
+    }
     else if (strcmp(setting->valuestring, "rf433") == 0)
     {
 #if (UM_FEATURE_ENABLED(RF433))

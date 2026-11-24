@@ -13,7 +13,7 @@ extern "C"
 
 #define UM_AUTOMATIONS_MAX_RULES 20   // Максимум правил
 #define UM_AUTOMATIONS_MAX_ACTIONS 5  // Максимум действий на правило
-#define UM_AUTOMATIONS_MAX_TERMS 4    // Максимум условий в any/all
+#define UM_AUTOMATIONS_MAX_TERMS 4    // Максимум условий в if.rules
 #define UM_AUTOMATIONS_MAX_PEERS 8    //Peer-ов, используемых в автоматизациях
 #define UM_AUTOMATIONS_PEER_ID_MAX 32 // Длина ID устройства
 
@@ -40,7 +40,7 @@ extern "C"
         float hysteresis;           // Гистерезис, 0 = выключен
     } um_automation_term_t;
 
-    /** Условие правила: ровно один из режимов any (ИЛИ) или all (И). */
+    /** Условие правила: тип any (ИЛИ) или all (И), список условий в if.rules. */
     typedef struct
     {
         bool use_or;                // true = any, false = all
@@ -87,7 +87,7 @@ extern "C"
 
     /**
      * @brief Добавить новое правило из JSON-объекта
-     * @param rule_json JSON с полями if (any|all), then и необязательным else
+     * @param rule_json JSON с полями if (type + rules), then и необязательным else
      * @return ESP_OK или код ошибки
      */
     esp_err_t um_automations_add_rule(cJSON *rule_json);
@@ -109,6 +109,11 @@ extern "C"
      * @return Строка JSON, нужно освободить free()
      */
     char *um_automations_get_config_json(void);
+
+    /**
+     * @brief Автоматизации включены (инверсия NVS-флага `autdis`)
+     */
+    bool um_automations_is_enabled(void);
 
 #ifdef __cplusplus
 }

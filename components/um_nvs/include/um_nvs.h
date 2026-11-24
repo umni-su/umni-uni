@@ -65,6 +65,7 @@ extern "C"
 #define UM_NVS_KEY_OPENCOLLECTORS "ocols"
 #define UM_NVS_KEY_WEBSERVER_TOKEN "httptoken"
 #define UM_NVS_KEY_SOCKET_PORT "sockp"
+#define UM_NVS_KEY_AUTOMATIONS_DISABLED "autdis"
 
 /* Default Values */
 #define UM_NVS_DEFAULT_NTP "0.ru.pool.ntp.org"
@@ -86,6 +87,7 @@ extern "C"
 #define UM_NVS_DEFAULT_MQTT_PORT 1883
 #define UM_NVS_DEFAULT_WEBHOOKS 0
 #define UM_NVS_DEFAULT_SOCKET_PORT 514
+#define UM_NVS_DEFAULT_AUTOMATIONS_DISABLED 0
 
 /* Network Mode Definitions */
 #define UM_NVS_NETWORK_MODE_NONE 0
@@ -402,6 +404,10 @@ extern "C"
     esp_err_t um_nvs_get_socket_port(uint16_t *port);
 
     esp_err_t um_nvs_set_socket_port(uint16_t port);
+
+    /* Automations: флаг централизованного управления (1 = автоматизации выключены) */
+    esp_err_t um_nvs_get_automations_disabled(bool *disabled);
+    esp_err_t um_nvs_set_automations_disabled(bool disabled);
 
 #ifdef __cplusplus
 }

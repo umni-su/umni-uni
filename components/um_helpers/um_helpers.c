@@ -326,6 +326,11 @@ esp_err_t um_helpers_get_systeminfo(cJSON **data)
         free(cap_json);
     }
 
+    bool automations_disabled = false;
+    if (um_nvs_get_automations_disabled(&automations_disabled) != ESP_OK)
+        automations_disabled = false;
+    cJSON_AddBoolToObject(systeminfo, "automations_enabled", !automations_disabled);
+
     um_network_interface_info_t interfaces[3];
     int count = um_helpers_get_network_interfaces(interfaces, 3);
 

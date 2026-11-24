@@ -73,3 +73,16 @@ esp_err_t update_thermostat_settings(void) {
     return ESP_OK;
 }
 ```
+
+## Ключ `autdis` (автоматизации)
+
+```c
+bool disabled = false;
+um_nvs_get_automations_disabled(&disabled); // ключа нет → false
+um_nvs_set_automations_disabled(true);       // 1 = автоматизации выключены
+```
+
+Отсутствующий ключ трактуется как `0` (автоматизации включены), поэтому старые
+устройства после OTA продолжают работать без миграции NVS. Значение `1` означает,
+что устройство управляется централизованно и локальные автоматизации запускать
+не нужно.
