@@ -1,12 +1,20 @@
 #include <string.h>
+#include <stdlib.h>
 #include <math.h>
+
 #include "um_automations.h"
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+
 #include "um_storage.h"
 #include "um_events.h"
 #include "um_capabilities.h"
+#include "um_trust.h"
 #include "base_config.h"
 #include "um_dio.h"
 #include "um_opencollectors.h"
@@ -16,15 +24,166 @@ static const char *TAG = "um_automations";
 
 #define AUTOMATIONS_FILE "/spiffs/automations.json"
 
+#define PEER_LOCAL 0
+#define PEER_INVALID 0xFF
+
+#define PEER_POLL_INTERVAL_MS 10000
+#define PEER_STALE_AFTER_MS 30000
+#define PEER_ACTION_QUEUE_SIZE 16
+#define PEER_ACTION_STACK 4096
+#define PEER_POLL_STACK 4096
+
+/* ---- состояние модуля ---- */
 static um_automation_rule_t s_rules[UM_AUTOMATIONS_MAX_RULES];
 static uint8_t s_rule_count = 0;
-static bool s_rule_state[UM_AUTOMATIONS_MAX_RULES] = {false};
-static double s_rule_last_value[UM_AUTOMATIONS_MAX_RULES];
-static bool s_rule_has_value[UM_AUTOMATIONS_MAX_RULES] = {false};
 
-// Вспомогательные функции
+/* Компактная таблица ID peer-ов. Индекс 0 зарезервирован за локальным устройством. */
+static char s_peer_ids[UM_AUTOMATIONS_MAX_PEERS][UM_AUTOMATIONS_PEER_ID_MAX];
+static uint8_t s_peer_count = 0;
+
+/* Состояние условий. Массивы статические, без аллокаций в рантайме. */
+static bool s_term_valid[UM_AUTOMATIONS_MAX_RULES][UM_AUTOMATIONS_MAX_TERMS];
+static bool s_term_state[UM_AUTOMATIONS_MAX_RULES][UM_AUTOMATIONS_MAX_TERMS];
+static float s_term_value[UM_AUTOMATIONS_MAX_RULES][UM_AUTOMATIONS_MAX_TERMS];
+static int64_t s_term_ts_ms[UM_AUTOMATIONS_MAX_RULES][UM_AUTOMATIONS_MAX_TERMS];
+static bool s_rule_state[UM_AUTOMATIONS_MAX_RULES];
+
+static SemaphoreHandle_t s_lock = NULL;
+static QueueHandle_t s_peer_action_q = NULL;
+static volatile bool s_network_up = false;
+
+typedef struct
+{
+    uint8_t peer_idx;
+    uint32_t cap;
+    char subtype[8];
+    uint8_t action;
+} peer_action_t;
+
+/* ------------------------------------------------------------------ */
+/* Утилиты                                                             */
+/* ------------------------------------------------------------------ */
+
+static int64_t now_ms(void)
+{
+    return (int64_t)(esp_timer_get_time() / 1000);
+}
+
+static const char *peer_id_by_idx(uint8_t idx)
+{
+    if (idx == PEER_LOCAL || idx > s_peer_count)
+        return "";
+    return s_peer_ids[idx - 1];
+}
+
+static uint8_t peer_find_idx(const char *id)
+{
+    if (!id || !id[0])
+        return PEER_LOCAL;
+    for (uint8_t i = 0; i < s_peer_count; i++)
+    {
+        if (strcmp(s_peer_ids[i], id) == 0)
+            return (uint8_t)(i + 1);
+    }
+    return PEER_LOCAL;
+}
+
+/** Интернирует ID в компактную таблицу. 0 = локально, 0xFF = ошибка. */
+static uint8_t peer_intern(const char *id)
+{
+    if (!id || !id[0])
+        return PEER_LOCAL;
+    size_t len = strlen(id);
+    if (len >= UM_AUTOMATIONS_PEER_ID_MAX)
+    {
+        ESP_LOGW(TAG, "Peer id is too long, skipped: %s", id);
+        return PEER_INVALID;
+    }
+
+    uint8_t existing = peer_find_idx(id);
+    if (existing != PEER_LOCAL)
+        return existing;
+
+    if (s_peer_count >= UM_AUTOMATIONS_MAX_PEERS)
+    {
+        ESP_LOGW(TAG, "Too many peers in automations (max %d), skipped: %s",
+                 UM_AUTOMATIONS_MAX_PEERS, id);
+        return PEER_INVALID;
+    }
+
+    strcpy(s_peer_ids[s_peer_count], id);
+    s_peer_count++;
+    return s_peer_count;
+
+}
+
+static void clear_rule_state(uint8_t idx)
+{
+    if (idx >= UM_AUTOMATIONS_MAX_RULES)
+        return;
+    s_rule_state[idx] = false;
+    for (int t = 0; t < UM_AUTOMATIONS_MAX_TERMS; t++)
+    {
+        s_term_valid[idx][t] = false;
+        s_term_state[idx][t] = false;
+        s_term_value[idx][t] = 0.0f;
+        s_term_ts_ms[idx][t] = 0;
+    }
+}
+
+static void clear_all_state(void)
+{
+    for (int i = 0; i < UM_AUTOMATIONS_MAX_RULES; i++)
+        clear_rule_state((uint8_t)i);
+}
+
+static uint32_t next_rule_id_locked(void)
+{
+    uint32_t max_id = 0;
+    for (uint8_t i = 0; i < s_rule_count; i++)
+    {
+        if (s_rules[i].id > max_id)
+            max_id = s_rules[i].id;
+    }
+    return max_id + 1;
+}
+
+static bool cap_is_sensor(uint32_t cap)
+{
+    return cap == UM_CAP_ONEWIRE || cap == UM_CAP_NTC1 || cap == UM_CAP_NTC2 ||
+           cap == UM_CAP_AI1 || cap == UM_CAP_AI2 || cap == UM_CAP_ADC ||
+           cap == UM_CAP_OPENTHERM ||
+           (cap >= UM_CAP_INP1 && cap <= UM_CAP_INP6) ||
+           (cap >= UM_CAP_OUT1 && cap <= UM_CAP_OUT8) ||
+           cap == UM_CAP_OC1 || cap == UM_CAP_OC2;
+}
+
+static bool cap_is_action(uint32_t cap)
+{
+    return (cap >= UM_CAP_OUT1 && cap <= UM_CAP_OUT8) ||
+           cap == UM_CAP_OC1 || cap == UM_CAP_OC2 ||
+           cap == UM_CAP_OPENTHERM;
+}
+
+static const char *safe_cap_name(uint32_t cap)
+{
+    const char *name = um_capabilities_get_name((um_capability_t)cap);
+    return name ? name : "unknown";
+}
+
+static bool subtype_matches(const char *rule_subtype, const char *event_subtype)
+{
+    if (!rule_subtype || rule_subtype[0] == 0)
+        return true;
+    if (!event_subtype || event_subtype[0] == 0)
+        return false;
+    return strcmp(rule_subtype, event_subtype) == 0;
+}
+
 static um_automation_op_t op_from_string(const char *op_str)
 {
+    if (!op_str)
+        return UM_AUTO_OP_EQUAL;
     if (strcmp(op_str, ">") == 0)
         return UM_AUTO_OP_GREATER;
     if (strcmp(op_str, "<") == 0)
@@ -60,72 +219,293 @@ static bool evaluate_condition(um_automation_op_t op, double sensor_value,
     {
     case UM_AUTO_OP_EQUAL:
         return fabs(sensor_value - threshold) < 1e-6;
-
     case UM_AUTO_OP_GREATER:
-        if (prev_state)
-        {
-            // Уже включено - остаёмся, пока не упадём ниже порога - гистерезис
-            return sensor_value > threshold - hysteresis;
-        }
-        else
-        {
-            // Выключено - включаем строго по условию if (> threshold)
-            return sensor_value > threshold;
-        }
-
+        return sensor_value > (prev_state ? threshold - hysteresis : threshold);
     case UM_AUTO_OP_GREATER_EQUAL:
-        if (prev_state)
-        {
-            // Уже включено - остаёмся, пока не упадём ниже порога - гистерезис
-            return sensor_value >= threshold - hysteresis;
-        }
-        else
-        {
-            // Выключено - включаем строго по условию if (>= threshold)
-            return sensor_value >= threshold;
-        }
-
+        return sensor_value >= (prev_state ? threshold - hysteresis : threshold);
     case UM_AUTO_OP_LESS:
-        if (prev_state)
-        {
-            // Уже включено - остаёмся, пока не поднимемся выше порога + гистерезис
-            return sensor_value < threshold + hysteresis;
-        }
-        else
-        {
-            // Выключено - включаем строго по условию if (< threshold)
-            return sensor_value < threshold;
-        }
-
+        return sensor_value < (prev_state ? threshold + hysteresis : threshold);
     case UM_AUTO_OP_LESS_EQUAL:
-        if (prev_state)
-        {
-            // Уже включено - остаёмся, пока не поднимемся выше порога + гистерезис
-            return sensor_value <= threshold + hysteresis;
-        }
-        else
-        {
-            // Выключено - включаем строго по условию if (<= threshold)
-            return sensor_value <= threshold;
-        }
-
+        return sensor_value <= (prev_state ? threshold + hysteresis : threshold);
     default:
         return false;
     }
 }
 
-// Выполнение одного действия
-static void execute_action(uint32_t cap, const char *subtype, uint8_t action)
+/* ------------------------------------------------------------------ */
+/* Парсинг / сериализация                                              */
+/* ------------------------------------------------------------------ */
+
+static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
 {
-    // Outputs 1-8
+    if (!cJSON_IsObject(json) || !out)
+        return ESP_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+
+    cJSON *peer = cJSON_GetObjectItem(json, "peer");
+    if (peer && cJSON_IsString(peer) && peer->valuestring[0])
+    {
+        out->peer_idx = peer_intern(peer->valuestring);
+        if (out->peer_idx == PEER_INVALID)
+            return ESP_ERR_INVALID_ARG;
+        if (um_trust_get(peer->valuestring) == NULL)
+            ESP_LOGW(TAG, "Peer %s is not paired yet", peer->valuestring);
+    }
+
+    cJSON *cap = cJSON_GetObjectItem(json, "capability");
+    cJSON *value = cJSON_GetObjectItem(json, "value");
+    if (!cJSON_IsString(cap) || !cJSON_IsNumber(value))
+        return ESP_ERR_INVALID_ARG;
+
+    um_capability_t c = um_capabilities_get_by_name(cap->valuestring);
+    if (c == UM_CAP_NONE || !cap_is_sensor(c))
+    {
+        ESP_LOGW(TAG, "Condition capability is not a sensor: %s", cap->valuestring);
+        return ESP_ERR_INVALID_ARG;
+    }
+    out->cap = c;
+    out->value = (float)value->valuedouble;
+
+    cJSON *op = cJSON_GetObjectItem(json, "op");
+    out->op = cJSON_IsString(op) ? op_from_string(op->valuestring) : UM_AUTO_OP_EQUAL;
+
+    cJSON *hyst = cJSON_GetObjectItem(json, "hysteresis");
+    if (cJSON_IsNumber(hyst))
+        out->hysteresis = (float)hyst->valuedouble;
+
+    cJSON *subtype = cJSON_GetObjectItem(json, "subtype");
+    if (cJSON_IsString(subtype) && subtype->valuestring[0])
+    {
+        strncpy(out->subtype, subtype->valuestring, sizeof(out->subtype) - 1);
+        out->subtype[sizeof(out->subtype) - 1] = 0;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t parse_condition(cJSON *if_obj, um_automation_condition_t *out)
+{
+    if (!cJSON_IsObject(if_obj) || !out)
+        return ESP_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+
+    cJSON *any = cJSON_GetObjectItem(if_obj, "any");
+    cJSON *all = cJSON_GetObjectItem(if_obj, "all");
+    if ((any != NULL) == (all != NULL))
+    {
+        ESP_LOGW(TAG, "Condition must contain exactly one of 'any' or 'all' (old format skipped)");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    cJSON *arr = any ? any : all;
+    if (!cJSON_IsArray(arr))
+        return ESP_ERR_INVALID_ARG;
+    int n = cJSON_GetArraySize(arr);
+    if (n < 1 || n > UM_AUTOMATIONS_MAX_TERMS)
+    {
+        ESP_LOGW(TAG, "Condition term count %d is out of range (1..%d)", n,
+                 UM_AUTOMATIONS_MAX_TERMS);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    out->use_or = (any != NULL);
+    out->term_count = (uint8_t)n;
+    for (int i = 0; i < n; i++)
+    {
+        esp_err_t err = parse_term(cJSON_GetArrayItem(arr, i), &out->terms[i]);
+        if (err != ESP_OK)
+            return err;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t parse_actions(cJSON *arr, um_automation_action_t *out, uint8_t *count,
+                               bool required)
+{
+    if (!count)
+        return ESP_ERR_INVALID_ARG;
+    *count = 0;
+    if (!arr)
+        return required ? ESP_ERR_INVALID_ARG : ESP_OK;
+    if (!cJSON_IsArray(arr))
+        return ESP_ERR_INVALID_ARG;
+
+    int n = cJSON_GetArraySize(arr);
+    if (n > UM_AUTOMATIONS_MAX_ACTIONS)
+    {
+        ESP_LOGW(TAG, "Too many actions (%d), truncating to %d", n,
+                 UM_AUTOMATIONS_MAX_ACTIONS);
+        n = UM_AUTOMATIONS_MAX_ACTIONS;
+    }
+    if (required && n == 0)
+        return ESP_ERR_INVALID_ARG;
+
+    for (int i = 0; i < n; i++)
+    {
+        cJSON *act = cJSON_GetArrayItem(arr, i);
+        if (!cJSON_IsObject(act))
+            continue;
+
+        cJSON *cap = cJSON_GetObjectItem(act, "capability");
+        cJSON *action = cJSON_GetObjectItem(act, "action");
+        if (!cJSON_IsString(cap) || !cJSON_IsNumber(action))
+            continue;
+        um_capability_t c = um_capabilities_get_by_name(cap->valuestring);
+        if (c == UM_CAP_NONE || !cap_is_action(c))
+        {
+            ESP_LOGW(TAG, "Action capability is not executable: %s", cap->valuestring);
+            continue;
+        }
+
+        um_automation_action_t *dst = &out[*count];
+        memset(dst, 0, sizeof(*dst));
+        dst->cap = c;
+        dst->action = action->valueint != 0 ? 1 : 0;
+
+        cJSON *peer = cJSON_GetObjectItem(act, "peer");
+        if (peer && cJSON_IsString(peer) && peer->valuestring[0])
+        {
+            dst->peer_idx = peer_intern(peer->valuestring);
+            if (dst->peer_idx == PEER_INVALID)
+                continue;
+            if (um_trust_get(peer->valuestring) == NULL)
+                ESP_LOGW(TAG, "Peer %s is not paired yet", peer->valuestring);
+        }
+
+        cJSON *subtype = cJSON_GetObjectItem(act, "subtype");
+        if (cJSON_IsString(subtype) && subtype->valuestring[0])
+        {
+            strncpy(dst->subtype, subtype->valuestring, sizeof(dst->subtype) - 1);
+            dst->subtype[sizeof(dst->subtype) - 1] = 0;
+        }
+        (*count)++;
+    }
+
+    if (required && *count == 0)
+        return ESP_ERR_INVALID_ARG;
+    return ESP_OK;
+}
+
+static esp_err_t parse_rule(cJSON *json, um_automation_rule_t *out)
+{
+    if (!cJSON_IsObject(json) || !out)
+        return ESP_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+
+    cJSON *id = cJSON_GetObjectItem(json, "id");
+    if (cJSON_IsNumber(id))
+        out->id = (uint32_t)id->valueint;
+    else
+        out->id = 0; // вызывающий присвоит следующий ID
+
+    esp_err_t err = parse_condition(cJSON_GetObjectItem(json, "if"), &out->condition);
+    if (err != ESP_OK)
+        return err;
+
+    err = parse_actions(cJSON_GetObjectItem(json, "then"),
+                        out->then_actions, &out->then_count, true);
+    if (err != ESP_OK)
+        return err;
+
+    err = parse_actions(cJSON_GetObjectItem(json, "else"),
+                        out->else_actions, &out->else_count, false);
+    return err;
+}
+
+static cJSON *condition_to_json(const um_automation_condition_t *c)
+{
+    cJSON *obj = cJSON_CreateObject();
+    if (!obj)
+        return NULL;
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr)
+    {
+        cJSON_Delete(obj);
+        return NULL;
+    }
+    cJSON_AddItemToObject(obj, c->use_or ? "any" : "all", arr);
+
+    for (int i = 0; i < c->term_count; i++)
+    {
+        const um_automation_term_t *t = &c->terms[i];
+        cJSON *item = cJSON_CreateObject();
+        if (!item)
+            continue;
+        const char *pid = peer_id_by_idx(t->peer_idx);
+        if (pid[0])
+            cJSON_AddStringToObject(item, "peer", pid);
+        cJSON_AddStringToObject(item, "capability", safe_cap_name(t->cap));
+        if (t->subtype[0])
+            cJSON_AddStringToObject(item, "subtype", t->subtype);
+        cJSON_AddStringToObject(item, "op", op_to_string(t->op));
+        cJSON_AddNumberToObject(item, "value", t->value);
+        if (t->hysteresis > 0.0f)
+            cJSON_AddNumberToObject(item, "hysteresis", t->hysteresis);
+        cJSON_AddItemToArray(arr, item);
+    }
+    return obj;
+}
+
+static void actions_to_json(cJSON *arr, const um_automation_action_t *actions, uint8_t count)
+{
+    for (int i = 0; i < count; i++)
+    {
+        cJSON *act = cJSON_CreateObject();
+        if (!act)
+            continue;
+        const char *pid = peer_id_by_idx(actions[i].peer_idx);
+        if (pid[0])
+            cJSON_AddStringToObject(act, "peer", pid);
+        cJSON_AddStringToObject(act, "capability", safe_cap_name(actions[i].cap));
+        if (actions[i].subtype[0])
+            cJSON_AddStringToObject(act, "subtype", actions[i].subtype);
+        cJSON_AddNumberToObject(act, "action", actions[i].action);
+        cJSON_AddItemToArray(arr, act);
+    }
+}
+
+static cJSON *build_rules_json_locked(void)
+{
+    cJSON *root = cJSON_CreateArray();
+    if (!root)
+        return NULL;
+
+    for (uint8_t i = 0; i < s_rule_count; i++)
+    {
+        const um_automation_rule_t *r = &s_rules[i];
+        cJSON *obj = cJSON_CreateObject();
+        if (!obj)
+            continue;
+        cJSON_AddNumberToObject(obj, "id", r->id);
+        cJSON_AddItemToObject(obj, "if", condition_to_json(&r->condition));
+
+        cJSON *then_arr = cJSON_CreateArray();
+        actions_to_json(then_arr, r->then_actions, r->then_count);
+        cJSON_AddItemToObject(obj, "then", then_arr);
+
+        if (r->else_count > 0)
+        {
+            cJSON *else_arr = cJSON_CreateArray();
+            actions_to_json(else_arr, r->else_actions, r->else_count);
+            cJSON_AddItemToObject(obj, "else", else_arr);
+        }
+        cJSON_AddItemToArray(root, obj);
+    }
+    return root;
+}
+
+/* ------------------------------------------------------------------ */
+/* Выполнение                                                          */
+/* ------------------------------------------------------------------ */
+
+static void execute_local_action(uint32_t cap, const char *subtype, uint8_t action)
+{
     if (cap >= UM_CAP_OUT1 && cap <= UM_CAP_OUT8)
     {
-        uint8_t idx = cap - UM_CAP_OUT1;
+        uint8_t idx = (uint8_t)(cap - UM_CAP_OUT1);
         um_dio_set_output((um_do_port_index_t)idx, action ? DO_HIGH : DO_LOW);
-        ESP_LOGI(TAG, "Set output %d to %d", idx, action);
+        ESP_LOGI(TAG, "Set output %d to %d", idx + 1, action);
         return;
     }
-    // OpenCollectors
 #if UM_FEATURE_ENABLED(OC1)
     if (cap == UM_CAP_OC1)
     {
@@ -142,861 +522,590 @@ static void execute_action(uint32_t cap, const char *subtype, uint8_t action)
         return;
     }
 #endif
-    // OpenTherm
     if (cap == UM_CAP_OPENTHERM)
     {
         if (subtype && strcmp(subtype, "ch") == 0)
-        {
-            um_ot_set_ch_en(action ? true : false);
-            ESP_LOGI(TAG, "Set OpenTherm CH to %d", action);
-        }
+            um_ot_set_ch_en(action != 0);
         else if (subtype && strcmp(subtype, "dhw") == 0)
-        {
-            um_ot_set_dhw_en(action ? true : false);
-            ESP_LOGI(TAG, "Set OpenTherm DHW to %d", action);
-        }
+            um_ot_set_dhw_en(action != 0);
         else
         {
             ESP_LOGW(TAG, "Unknown OpenTherm subtype: %s", subtype ? subtype : "NULL");
+            return;
         }
+        ESP_LOGI(TAG, "Set OpenTherm %s to %d", subtype, action);
         return;
     }
-    ESP_LOGW(TAG, "Unsupported action capability: %s", um_capabilities_get_name(cap));
+    // rf433 как action будет добавлен отдельно
+    ESP_LOGW(TAG, "Unsupported local action capability: %s", safe_cap_name(cap));
 }
 
-// Проверка и выполнение правил
-static void check_automations(um_capability_t cap, const char *subtype, double value)
+/** Задел под будущий push/syslog. Пока публикуем событие и пишем лог. */
+static void report_peer_unavailable(const char *peer_id, uint32_t cap,
+                                    const char *subtype, esp_err_t err)
 {
-    for (int i = 0; i < s_rule_count; i++)
-    {
-        um_automation_rule_t *rule = &s_rules[i];
+    ESP_LOGW(TAG, "Peer unavailable: id=%s cap=%s subtype=%s err=%s",
+             peer_id ? peer_id : "?",
+             safe_cap_name(cap),
+             subtype ? subtype : "",
+             esp_err_to_name(err));
 
-        // Проверяем capability
-        if (rule->condition_cap != (uint32_t)cap)
+    um_event_peer_unavailable_payload_t payload;
+    memset(&payload, 0, sizeof(payload));
+    if (peer_id)
+        strncpy(payload.peer_id, peer_id, sizeof(payload.peer_id) - 1);
+    payload.capability = (uint8_t)cap;
+    if (subtype)
+        strncpy(payload.subtype, subtype, sizeof(payload.subtype) - 1);
+    payload.err = (int)err;
+    payload.age_ms = 0;
+
+    // TODO: подключить push / syslog / SSE (um_webhooks, um_sse_server),
+    // подписавшись на UMNI_EVENT_PEER_UNAVAILABLE.
+    um_event_publish(UMNI_EVENT_PEER_UNAVAILABLE, &payload, sizeof(payload), 0);
+}
+
+static void dispatch_actions_locked(const um_automation_rule_t *rule, bool condition_true)
+{
+    const um_automation_action_t *actions = condition_true ? rule->then_actions : rule->else_actions;
+    uint8_t count = condition_true ? rule->then_count : rule->else_count;
+
+    for (int i = 0; i < count; i++)
+    {
+        const um_automation_action_t *act = &actions[i];
+        if (act->peer_idx == PEER_LOCAL)
+        {
+            execute_local_action(act->cap, act->subtype[0] ? act->subtype : NULL, act->action);
+            continue;
+        }
+
+        if (!s_peer_action_q)
+            continue;
+        peer_action_t item = {
+            .peer_idx = act->peer_idx,
+            .cap = act->cap,
+            .action = act->action,
+        };
+        strncpy(item.subtype, act->subtype, sizeof(item.subtype) - 1);
+        if (xQueueSend(s_peer_action_q, &item, 0) != pdTRUE)
+            ESP_LOGW(TAG, "Peer action queue is full, dropped action for %s",
+                     peer_id_by_idx(act->peer_idx));
+    }
+}
+
+static void update_term_locked(uint8_t rule_idx, uint8_t term_idx, float value)
+{
+    um_automation_term_t *term = &s_rules[rule_idx].condition.terms[term_idx];
+    bool prev = s_term_state[rule_idx][term_idx];
+    s_term_value[rule_idx][term_idx] = value;
+    s_term_ts_ms[rule_idx][term_idx] = now_ms();
+    s_term_valid[rule_idx][term_idx] = true;
+    s_term_state[rule_idx][term_idx] =
+        evaluate_condition(term->op, value, term->value, term->hysteresis, prev);
+}
+
+static void recompute_rules_locked(void)
+{
+    int64_t now = now_ms();
+
+    for (uint8_t i = 0; i < s_rule_count; i++)
+    {
+        const um_automation_condition_t *cond = &s_rules[i].condition;
+        bool overall = cond->use_or ? false : true;
+
+        for (int t = 0; t < cond->term_count; t++)
+        {
+            bool was_valid = s_term_valid[i][t];
+            if (was_valid && s_rules[i].condition.terms[t].peer_idx != PEER_LOCAL &&
+                now - s_term_ts_ms[i][t] > PEER_STALE_AFTER_MS)
+            {
+                s_term_valid[i][t] = false;
+                s_term_state[i][t] = false;
+                ESP_LOGW(TAG, "Rule %u term %d is stale, treating as false", s_rules[i].id, t);
+            }
+
+            bool term_state = s_term_valid[i][t] ? s_term_state[i][t] : false;
+            if (cond->use_or)
+                overall = overall || term_state;
+            else
+                overall = overall && term_state;
+        }
+
+        if (overall != s_rule_state[i])
+        {
+            s_rule_state[i] = overall;
+            ESP_LOGI(TAG, "Rule %u -> %s", s_rules[i].id, overall ? "then" : "else");
+            dispatch_actions_locked(&s_rules[i], overall);
+        }
+    }
+}
+
+static bool update_terms_locked(uint8_t peer_idx, uint32_t cap,
+                                const char *subtype, float value)
+{
+    bool updated = false;
+    for (uint8_t i = 0; i < s_rule_count; i++)
+    {
+        for (int t = 0; t < s_rules[i].condition.term_count; t++)
+        {
+            um_automation_term_t *term = &s_rules[i].condition.terms[t];
+            if (term->peer_idx != peer_idx || term->cap != cap)
+                continue;
+            if (!subtype_matches(term->subtype, subtype))
+                continue;
+            update_term_locked(i, (uint8_t)t, value);
+            updated = true;
+        }
+    }
+    return updated;
+}
+
+/* ------------------------------------------------------------------ */
+/* Фоновые задачи                                                      */
+/* ------------------------------------------------------------------ */
+
+static void peer_action_task(void *arg)
+{
+    (void)arg;
+    peer_action_t item;
+
+    while (xQueueReceive(s_peer_action_q, &item, portMAX_DELAY) == pdTRUE)
+    {
+        while (!s_network_up)
+            vTaskDelay(pdMS_TO_TICKS(500));
+
+        char peer_id[UM_AUTOMATIONS_PEER_ID_MAX] = {0};
+        if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) == pdTRUE)
+        {
+            strncpy(peer_id, peer_id_by_idx(item.peer_idx), sizeof(peer_id) - 1);
+            xSemaphoreGive(s_lock);
+        }
+        if (!peer_id[0])
             continue;
 
-        // Проверяем subtype (если в правиле задан)
-        if (strlen(rule->condition_subtype) > 0)
+        esp_err_t err = um_trust_peer_execute_action(
+            peer_id, item.cap, item.subtype[0] ? item.subtype : NULL, item.action);
+        if (err != ESP_OK)
+            report_peer_unavailable(peer_id, item.cap,
+                                    item.subtype[0] ? item.subtype : NULL, err);
+    }
+}
+
+static bool peer_key_equal(uint8_t peer_idx, uint32_t cap, const char *subtype,
+                           uint8_t other_peer, uint32_t other_cap, const char *other_sub)
+{
+    if (peer_idx != other_peer || cap != other_cap)
+        return false;
+    if (!subtype && !other_sub)
+        return true;
+    if (!subtype || !other_sub)
+        return false;
+    return strcmp(subtype, other_sub) == 0;
+}
+
+static void poll_peer_sensors(void)
+{
+    for (uint8_t i = 0; i < s_rule_count; i++)
+    {
+        for (int t = 0; t < s_rules[i].condition.term_count; t++)
         {
-            if (subtype == NULL || strlen(subtype) == 0)
+            um_automation_term_t *term = &s_rules[i].condition.terms[t];
+            if (term->peer_idx == PEER_LOCAL)
+                continue;
+
+            // Опрашиваем каждую уникальную пару (peer, capability, subtype) один раз.
+            bool duplicate = false;
+            for (uint8_t ii = 0; ii <= i && !duplicate; ii++)
             {
-                continue; // В правиле есть subtype, но в событии нет
+                int limit = (ii == i) ? t : s_rules[ii].condition.term_count;
+                for (int tt = 0; tt < limit; tt++)
+                {
+                    um_automation_term_t *other = &s_rules[ii].condition.terms[tt];
+                    if (other->peer_idx == PEER_LOCAL)
+                        continue;
+                    if (peer_key_equal(term->peer_idx, term->cap, term->subtype,
+                                       other->peer_idx, other->cap, other->subtype))
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
             }
-            if (strcmp(rule->condition_subtype, subtype) != 0)
+            if (duplicate)
+                continue;
+
+            char peer_id[UM_AUTOMATIONS_PEER_ID_MAX] = {0};
+            char subtype[32] = {0};
+            uint32_t cap = term->cap;
+            if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+                continue;
+            strncpy(peer_id, peer_id_by_idx(term->peer_idx), sizeof(peer_id) - 1);
+            strncpy(subtype, term->subtype, sizeof(subtype) - 1);
+            xSemaphoreGive(s_lock);
+            if (!peer_id[0])
+                continue;
+
+            const char *cap_name = safe_cap_name(cap);
+            float value = 0.0f;
+            bool is_bool = false;
+            int64_t age_ms = 0;
+            esp_err_t err = um_trust_peer_read_sensor(
+                peer_id, cap_name, subtype[0] ? subtype : NULL,
+                &value, &is_bool, &age_ms);
+
+            if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) == pdTRUE)
             {
-                continue; // subtype не совпадает
+                if (err == ESP_OK)
+                    update_terms_locked(term->peer_idx, cap, subtype[0] ? subtype : NULL, value);
+                else
+                {
+                    for (uint8_t ri = 0; ri < s_rule_count; ri++)
+                    {
+                        for (int rt = 0; rt < s_rules[ri].condition.term_count; rt++)
+                        {
+                            um_automation_term_t *x = &s_rules[ri].condition.terms[rt];
+                            if (peer_key_equal(term->peer_idx, cap, subtype[0] ? subtype : NULL,
+                                               x->peer_idx, x->cap, x->subtype))
+                            {
+                                s_term_valid[ri][rt] = false;
+                                s_term_state[ri][rt] = false;
+                            }
+                        }
+                    }
+                }
+                recompute_rules_locked();
+                xSemaphoreGive(s_lock);
             }
-        }
 
-        // Проверяем значение
-        bool condition_true = evaluate_condition(
-            rule->op, value,
-            rule->value,
-            rule->hysteresis,
-            s_rule_state[i]);
-        s_rule_state[i] = condition_true;
-        s_rule_last_value[i] = value;
-        s_rule_has_value[i] = true;
-
-        ESP_LOGI(TAG, "Rule %d: cap=%d subtype=%s value=%.2f th=%.2f -> %s",
-                 rule->id, cap, subtype ? subtype : "NULL",
-                 value, rule->value, condition_true ? "true" : "false");
-
-        ESP_LOGI(TAG, "Rule %d: hysteresis=%.2f, state=%d, value=%.2f, th=%.2f",
-                 rule->id, rule->hysteresis, s_rule_state[i], value, rule->value);
-
-        if (condition_true)
-        {
-            for (int j = 0; j < rule->then_count; j++)
+            if (err == ESP_OK)
             {
-                execute_action(rule->then_actions[j].cap,
-                               rule->then_actions[j].subtype,
-                               rule->then_actions[j].action);
+                um_event_peer_sensor_payload_t payload;
+                memset(&payload, 0, sizeof(payload));
+                strncpy(payload.peer_id, peer_id, sizeof(payload.peer_id) - 1);
+                payload.capability = (uint8_t)cap;
+                strncpy(payload.subtype, subtype, sizeof(payload.subtype) - 1);
+                payload.value = value;
+                payload.is_bool = is_bool;
+                payload.age_ms = age_ms;
+                // Не публикуем в UMNI_EVENT_SENSOR_CHANGED, чтобы не уйти в webhook-петлю.
+                um_event_publish(UMNI_EVENT_PEER_SENSOR_CHANGED, &payload, sizeof(payload), 0);
             }
-        }
-        else if (rule->else_count > 0)
-        {
-            for (int j = 0; j < rule->else_count; j++)
+            else
             {
-                execute_action(rule->else_actions[j].cap,
-                               rule->else_actions[j].subtype,
-                               rule->else_actions[j].action);
+                report_peer_unavailable(peer_id, cap, subtype[0] ? subtype : NULL, err);
             }
         }
     }
 }
 
-// Обработчик событий
+static void peer_poll_task(void *arg)
+{
+    (void)arg;
+    while (!s_network_up)
+        vTaskDelay(pdMS_TO_TICKS(500));
+
+    while (1)
+    {
+        poll_peer_sensors();
+        vTaskDelay(pdMS_TO_TICKS(PEER_POLL_INTERVAL_MS));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Обработчики событий                                                 */
+/* ------------------------------------------------------------------ */
+
 static void automations_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    if (id == UMNI_EVENT_SENSOR_CHANGED)
+    (void)arg;
+    (void)base;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return;
+
+    if (id == UMNI_EVENT_SENSOR_CHANGED && data)
     {
         um_event_sensor_payload_t *payload = (um_event_sensor_payload_t *)data;
-        if (payload)
-        {
-            check_automations(
-                (um_capability_t)payload->capability,
-                payload->serial,
-                payload->value);
-        }
+        if (payload->serial)
+            update_terms_locked(PEER_LOCAL, payload->capability, payload->serial, payload->value);
+        else
+            update_terms_locked(PEER_LOCAL, payload->capability, NULL, payload->value);
+        recompute_rules_locked();
     }
+    else if (id == UMNI_EVENT_PEER_SENSOR_CHANGED && data)
+    {
+        // Событие опубликовано для внешних подписчиков; данные уже обновлены
+        // в poll_peer_sensors(). Повторно ничего не делаем.
+        (void)data;
+    }
+
+    xSemaphoreGive(s_lock);
 }
 
-// Загрузка правил из файла
-static esp_err_t load_rules_from_file(void)
+static void network_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)base;
+    (void)data;
+    if (id == UMNI_EVENT_ETH_CONNECTED || id == UMNI_EVENT_WIFI_CONNECTED)
+        s_network_up = true;
+    else if (id == UMNI_EVENT_ETH_DISCONNECTED || id == UMNI_EVENT_WIFI_DISCONNECTED)
+        s_network_up = false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Загрузка и публичный API                                            */
+/* ------------------------------------------------------------------ */
+
+static void load_rules_from_file(void)
 {
     char *json_str = um_storage_read_json_string(AUTOMATIONS_FILE);
-    if (json_str == NULL)
+    if (!json_str)
     {
         ESP_LOGI(TAG, "No automations file, starting empty");
-        s_rule_count = 0;
-        return ESP_OK;
+        if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) == pdTRUE)
+        {
+            s_rule_count = 0;
+            s_peer_count = 0;
+            clear_all_state();
+            xSemaphoreGive(s_lock);
+        }
+        return;
     }
 
     cJSON *root = cJSON_Parse(json_str);
     free(json_str);
-
-    if (root == NULL)
-    {
-        ESP_LOGE(TAG, "Failed to parse automations JSON");
-        s_rule_count = 0;
-        return ESP_FAIL;
-    }
-
     if (!cJSON_IsArray(root))
     {
-        ESP_LOGE(TAG, "Automations JSON is not an array");
+        ESP_LOGW(TAG, "Invalid automations file, ignoring");
         cJSON_Delete(root);
-        s_rule_count = 0;
-        return ESP_FAIL;
+        if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) == pdTRUE)
+        {
+            s_rule_count = 0;
+            s_peer_count = 0;
+            clear_all_state();
+            xSemaphoreGive(s_lock);
+        }
+        return;
     }
 
-    int array_size = cJSON_GetArraySize(root);
-    if (array_size > UM_AUTOMATIONS_MAX_RULES)
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
     {
-        ESP_LOGW(TAG, "Too many rules (%d), truncating to %d", array_size, UM_AUTOMATIONS_MAX_RULES);
-        array_size = UM_AUTOMATIONS_MAX_RULES;
+        cJSON_Delete(root);
+        return;
     }
 
     s_rule_count = 0;
-    for (int i = 0; i < array_size; i++)
+    s_peer_count = 0;
+    clear_all_state();
+
+    int size = cJSON_GetArraySize(root);
+    if (size > UM_AUTOMATIONS_MAX_RULES)
     {
-        cJSON *rule_obj = cJSON_GetArrayItem(root, i);
-        if (!rule_obj)
-            continue;
-
-        um_automation_rule_t rule = {0};
-
-        // id
-        cJSON *id_json = cJSON_GetObjectItem(rule_obj, "id");
-        rule.id = cJSON_IsNumber(id_json) ? id_json->valueint : i + 1;
-
-        // if
-        cJSON *if_obj = cJSON_GetObjectItem(rule_obj, "if");
-        if (!if_obj)
-        {
-            ESP_LOGW(TAG, "Rule %d missing 'if'", rule.id);
-            continue;
-        }
-
-        cJSON *cap_json = cJSON_GetObjectItem(if_obj, "capability");
-        cJSON *op_json = cJSON_GetObjectItem(if_obj, "op");
-        cJSON *val_json = cJSON_GetObjectItem(if_obj, "value");
-
-        cJSON *hyst_json = cJSON_GetObjectItem(if_obj, "hysteresis");
-        rule.hysteresis = cJSON_IsNumber(hyst_json) ? hyst_json->valuedouble : 0.0;
-
-        if (!cap_json || !cJSON_IsString(cap_json) ||
-            !op_json || !cJSON_IsString(op_json) ||
-            !val_json || !cJSON_IsNumber(val_json))
-        {
-            ESP_LOGW(TAG, "Rule %d invalid 'if' fields", rule.id);
-            continue;
-        }
-
-        rule.condition_cap = um_capabilities_get_by_name(cap_json->valuestring);
-        if (rule.condition_cap == UM_CAP_NONE)
-        {
-            ESP_LOGW(TAG, "Rule %d unknown capability '%s'", rule.id, cap_json->valuestring);
-            continue;
-        }
-
-        cJSON *subtype_json = cJSON_GetObjectItem(if_obj, "subtype");
-        if (subtype_json && cJSON_IsString(subtype_json))
-        {
-            strncpy(rule.condition_subtype, subtype_json->valuestring, sizeof(rule.condition_subtype) - 1);
-            rule.condition_subtype[sizeof(rule.condition_subtype) - 1] = 0;
-        }
-        else
-        {
-            rule.condition_subtype[0] = 0;
-        }
-
-        rule.op = op_from_string(op_json->valuestring);
-        rule.value = val_json->valuedouble;
-
-        // then
-        cJSON *then_arr = cJSON_GetObjectItem(rule_obj, "then");
-        if (!then_arr || !cJSON_IsArray(then_arr))
-        {
-            ESP_LOGW(TAG, "Rule %d missing 'then' array", rule.id);
-            continue;
-        }
-
-        int then_size = cJSON_GetArraySize(then_arr);
-        if (then_size > UM_AUTOMATIONS_MAX_ACTIONS)
-            then_size = UM_AUTOMATIONS_MAX_ACTIONS;
-        rule.then_count = 0;
-
-        for (int j = 0; j < then_size; j++)
-        {
-            cJSON *act = cJSON_GetArrayItem(then_arr, j);
-            if (!act)
-                continue;
-
-            cJSON *act_cap = cJSON_GetObjectItem(act, "capability");
-            cJSON *act_act = cJSON_GetObjectItem(act, "action");
-            if (!act_cap || !cJSON_IsString(act_cap) || !act_act || !cJSON_IsNumber(act_act))
-                continue;
-
-            uint32_t cap_act = um_capabilities_get_by_name(act_cap->valuestring);
-            if (cap_act == UM_CAP_NONE)
-                continue;
-
-            rule.then_actions[rule.then_count].cap = cap_act;
-
-            cJSON *act_sub = cJSON_GetObjectItem(act, "subtype");
-            if (act_sub && cJSON_IsString(act_sub))
-            {
-                strncpy(rule.then_actions[rule.then_count].subtype, act_sub->valuestring,
-                        sizeof(rule.then_actions[0].subtype) - 1);
-                rule.then_actions[rule.then_count].subtype[sizeof(rule.then_actions[0].subtype) - 1] = 0;
-            }
-            else
-            {
-                rule.then_actions[rule.then_count].subtype[0] = 0;
-            }
-
-            rule.then_actions[rule.then_count].action = (uint8_t)act_act->valueint;
-            rule.then_count++;
-        }
-
-        // else (опционально)
-        cJSON *else_arr = cJSON_GetObjectItem(rule_obj, "else");
-        if (else_arr && cJSON_IsArray(else_arr))
-        {
-            int else_size = cJSON_GetArraySize(else_arr);
-            if (else_size > UM_AUTOMATIONS_MAX_ACTIONS)
-                else_size = UM_AUTOMATIONS_MAX_ACTIONS;
-            rule.else_count = 0;
-
-            for (int j = 0; j < else_size; j++)
-            {
-                cJSON *act = cJSON_GetArrayItem(else_arr, j);
-                if (!act)
-                    continue;
-
-                cJSON *act_cap = cJSON_GetObjectItem(act, "capability");
-                cJSON *act_act = cJSON_GetObjectItem(act, "action");
-                if (!act_cap || !cJSON_IsString(act_cap) || !act_act || !cJSON_IsNumber(act_act))
-                    continue;
-
-                uint32_t cap_act = um_capabilities_get_by_name(act_cap->valuestring);
-                if (cap_act == UM_CAP_NONE)
-                    continue;
-
-                rule.else_actions[rule.else_count].cap = cap_act;
-
-                cJSON *act_sub = cJSON_GetObjectItem(act, "subtype");
-                if (act_sub && cJSON_IsString(act_sub))
-                {
-                    strncpy(rule.else_actions[rule.else_count].subtype, act_sub->valuestring,
-                            sizeof(rule.else_actions[0].subtype) - 1);
-                    rule.else_actions[rule.else_count].subtype[sizeof(rule.else_actions[0].subtype) - 1] = 0;
-                }
-                else
-                {
-                    rule.else_actions[rule.else_count].subtype[0] = 0;
-                }
-
-                ESP_LOGI(TAG, "Rule %d: hysteresis=%.2f", rule.id, rule.hysteresis);
-
-                rule.else_actions[rule.else_count].action = (uint8_t)act_act->valueint;
-                rule.else_count++;
-            }
-        }
-        else
-        {
-            rule.else_count = 0;
-        }
-        s_rule_state[s_rule_count] = false;
-        s_rule_has_value[s_rule_count] = false;
-        s_rules[s_rule_count++] = rule;
+        ESP_LOGW(TAG, "Too many rules (%d), truncating to %d", size, UM_AUTOMATIONS_MAX_RULES);
+        size = UM_AUTOMATIONS_MAX_RULES;
     }
 
+    for (int i = 0; i < size; i++)
+    {
+        um_automation_rule_t rule;
+        if (parse_rule(cJSON_GetArrayItem(root, i), &rule) != ESP_OK)
+        {
+            ESP_LOGW(TAG, "Skipping invalid rule #%d (old format is not supported)", i);
+            continue;
+        }
+        if (rule.id == 0)
+            rule.id = next_rule_id_locked();
+        s_rules[s_rule_count] = rule;
+        s_rule_count++;
+    }
+    xSemaphoreGive(s_lock);
     cJSON_Delete(root);
-    ESP_LOGI(TAG, "Loaded %d automations rules", s_rule_count);
-    return ESP_OK;
+
+    ESP_LOGI(TAG, "Loaded %d rules, %d peers", s_rule_count, s_peer_count);
 }
 
-// Сохранение правил в файл
-esp_err_t um_automations_save(void)
+esp_err_t um_automations_init(void)
 {
-    cJSON *root = cJSON_CreateArray();
-    if (root == NULL)
+    s_lock = xSemaphoreCreateMutex();
+    s_peer_action_q = xQueueCreate(PEER_ACTION_QUEUE_SIZE, sizeof(peer_action_t));
+    if (!s_lock || !s_peer_action_q)
+    {
+        ESP_LOGE(TAG, "Failed to allocate synchronization primitives");
         return ESP_ERR_NO_MEM;
-
-    for (int i = 0; i < s_rule_count; i++)
-    {
-        um_automation_rule_t *r = &s_rules[i];
-        cJSON *rule_obj = cJSON_CreateObject();
-        if (!rule_obj)
-            continue;
-
-        cJSON_AddNumberToObject(rule_obj, "id", r->id);
-
-        // if
-        cJSON *if_obj = cJSON_CreateObject();
-        cJSON_AddStringToObject(if_obj, "capability", um_capabilities_get_name(r->condition_cap));
-        if (strlen(r->condition_subtype) > 0)
-        {
-            cJSON_AddStringToObject(if_obj, "subtype", r->condition_subtype);
-        }
-        cJSON_AddStringToObject(if_obj, "op", op_to_string(r->op));
-        cJSON_AddNumberToObject(if_obj, "value", r->value);
-        if (r->hysteresis > 0)
-        {
-            cJSON_AddNumberToObject(if_obj, "hysteresis", r->hysteresis);
-        }
-        cJSON_AddItemToObject(rule_obj, "if", if_obj);
-
-        // then
-        cJSON *then_arr = cJSON_CreateArray();
-        for (int j = 0; j < r->then_count; j++)
-        {
-            cJSON *act = cJSON_CreateObject();
-            cJSON_AddStringToObject(act, "capability", um_capabilities_get_name(r->then_actions[j].cap));
-            if (strlen(r->then_actions[j].subtype) > 0)
-                cJSON_AddStringToObject(act, "subtype", r->then_actions[j].subtype);
-            cJSON_AddNumberToObject(act, "action", r->then_actions[j].action);
-            cJSON_AddItemToArray(then_arr, act);
-        }
-        cJSON_AddItemToObject(rule_obj, "then", then_arr);
-
-        // else
-        if (r->else_count > 0)
-        {
-            cJSON *else_arr = cJSON_CreateArray();
-            for (int j = 0; j < r->else_count; j++)
-            {
-                cJSON *act = cJSON_CreateObject();
-                cJSON_AddStringToObject(act, "capability", um_capabilities_get_name(r->else_actions[j].cap));
-                if (strlen(r->else_actions[j].subtype) > 0)
-                    cJSON_AddStringToObject(act, "subtype", r->else_actions[j].subtype);
-                cJSON_AddNumberToObject(act, "action", r->else_actions[j].action);
-                cJSON_AddItemToArray(else_arr, act);
-            }
-            cJSON_AddItemToObject(rule_obj, "else", else_arr);
-        }
-
-        cJSON_AddItemToArray(root, rule_obj);
     }
 
-    char *json_str = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
+    clear_all_state();
+    load_rules_from_file();
 
-    if (json_str == NULL)
+    esp_err_t err = um_event_subscribe(UMNI_EVENT_SENSOR_CHANGED, automations_event_handler, NULL);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "Failed to subscribe to sensor events: %s", esp_err_to_name(err));
+
+    err = um_event_subscribe(UMNI_EVENT_ETH_CONNECTED, network_event_handler, NULL);
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "Failed to subscribe to ETH connected: %s", esp_err_to_name(err));
+    err = um_event_subscribe(UMNI_EVENT_ETH_DISCONNECTED, network_event_handler, NULL);
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "Failed to subscribe to ETH disconnected: %s", esp_err_to_name(err));
+    err = um_event_subscribe(UMNI_EVENT_WIFI_CONNECTED, network_event_handler, NULL);
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "Failed to subscribe to WIFI connected: %s", esp_err_to_name(err));
+    err = um_event_subscribe(UMNI_EVENT_WIFI_DISCONNECTED, network_event_handler, NULL);
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "Failed to subscribe to WIFI disconnected: %s", esp_err_to_name(err));
+
+    if (xTaskCreate(peer_action_task, "auto_act", PEER_ACTION_STACK, NULL, 2, NULL) != pdPASS)
+    {
+        ESP_LOGE(TAG, "Failed to create peer action task");
         return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreate(peer_poll_task, "auto_poll", PEER_POLL_STACK, NULL, 2, NULL) != pdPASS)
+    {
+        ESP_LOGE(TAG, "Failed to create peer poll task");
+        return ESP_ERR_NO_MEM;
+    }
 
-    esp_err_t err = um_storage_write_json(AUTOMATIONS_FILE, json_str);
-    if (err == ESP_OK)
-    {
-        ESP_LOGI(TAG, "Saved %d rules", s_rule_count);
-    }
-    else
-    {
-        ESP_LOGE(TAG, "Failed to write automations file");
-    }
-    free(json_str);
-    return err;
+    ESP_LOGI(TAG, "Automations initialized: %d rules, %d peers", s_rule_count, s_peer_count);
+    return ESP_OK;
 }
 
 esp_err_t um_automations_reload(void)
 {
-    return load_rules_from_file();
+    load_rules_from_file();
+    return ESP_OK;
+}
+
+esp_err_t um_automations_save(void)
+{
+    if (!s_lock)
+        return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
+    cJSON *root = build_rules_json_locked();
+    uint8_t count = s_rule_count;
+    xSemaphoreGive(s_lock);
+
+    if (!root)
+        return ESP_ERR_NO_MEM;
+    char *json_str = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json_str)
+        return ESP_ERR_NO_MEM;
+
+    esp_err_t err = um_storage_write_json(AUTOMATIONS_FILE, json_str);
+    if (err == ESP_OK)
+        ESP_LOGI(TAG, "Saved %d rules", count);
+    else
+        ESP_LOGE(TAG, "Failed to write automations file: %s", esp_err_to_name(err));
+    return err;
 }
 
 esp_err_t um_automations_add_rule(cJSON *rule_json)
 {
+    if (!s_lock)
+        return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
     if (s_rule_count >= UM_AUTOMATIONS_MAX_RULES)
     {
+        xSemaphoreGive(s_lock);
         ESP_LOGE(TAG, "Max rules reached (%d)", UM_AUTOMATIONS_MAX_RULES);
         return ESP_ERR_NO_MEM;
     }
 
-    um_automation_rule_t new_rule = {0};
-
-    // ID
-    cJSON *id_json = cJSON_GetObjectItem(rule_json, "id");
-    if (cJSON_IsNumber(id_json))
+    um_automation_rule_t rule;
+    esp_err_t err = parse_rule(rule_json, &rule);
+    if (err == ESP_OK)
     {
-        new_rule.id = id_json->valueint;
+        if (rule.id == 0)
+            rule.id = next_rule_id_locked();
+        uint8_t idx = s_rule_count++;
+        s_rules[idx] = rule;
+        clear_rule_state(idx);
     }
-    else
-    {
-        uint32_t max_id = 0;
-        for (int i = 0; i < s_rule_count; i++)
-        {
-            if (s_rules[i].id > max_id)
-                max_id = s_rules[i].id;
-        }
-        new_rule.id = max_id + 1;
-    }
+    xSemaphoreGive(s_lock);
 
-    // if
-    cJSON *if_obj = cJSON_GetObjectItem(rule_json, "if");
-    if (!if_obj)
-    {
-        ESP_LOGE(TAG, "Missing 'if' field");
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    cJSON *cap_json = cJSON_GetObjectItem(if_obj, "capability");
-    cJSON *op_json = cJSON_GetObjectItem(if_obj, "op");
-    cJSON *val_json = cJSON_GetObjectItem(if_obj, "value");
-
-    if (!cap_json || !op_json || !val_json)
-    {
-        ESP_LOGE(TAG, "Invalid 'if' fields");
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    cJSON *hyst_json = cJSON_GetObjectItem(if_obj, "hysteresis");
-    new_rule.hysteresis = cJSON_IsNumber(hyst_json) ? hyst_json->valuedouble : 0.0;
-
-    new_rule.condition_cap = um_capabilities_get_by_name(cap_json->valuestring);
-    if (new_rule.condition_cap == UM_CAP_NONE)
-    {
-        ESP_LOGE(TAG, "Unknown capability: %s", cap_json->valuestring);
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    cJSON *subtype_json = cJSON_GetObjectItem(if_obj, "subtype");
-    if (subtype_json && cJSON_IsString(subtype_json))
-    {
-        strncpy(new_rule.condition_subtype, subtype_json->valuestring, sizeof(new_rule.condition_subtype) - 1);
-        new_rule.condition_subtype[sizeof(new_rule.condition_subtype) - 1] = 0;
-    }
-    else
-    {
-        new_rule.condition_subtype[0] = 0;
-    }
-
-    new_rule.op = op_from_string(op_json->valuestring);
-    new_rule.value = val_json->valuedouble;
-
-    // then
-    cJSON *then_arr = cJSON_GetObjectItem(rule_json, "then");
-    if (!then_arr || !cJSON_IsArray(then_arr))
-    {
-        ESP_LOGE(TAG, "Missing or invalid 'then' array");
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    int then_size = cJSON_GetArraySize(then_arr);
-    if (then_size > UM_AUTOMATIONS_MAX_ACTIONS)
-        then_size = UM_AUTOMATIONS_MAX_ACTIONS;
-    new_rule.then_count = 0;
-
-    for (int j = 0; j < then_size; j++)
-    {
-        cJSON *act = cJSON_GetArrayItem(then_arr, j);
-        if (!act)
-            continue;
-
-        cJSON *act_cap = cJSON_GetObjectItem(act, "capability");
-        cJSON *act_act = cJSON_GetObjectItem(act, "action");
-        if (!act_cap || !act_act)
-            continue;
-
-        uint32_t cap = um_capabilities_get_by_name(act_cap->valuestring);
-        if (cap == UM_CAP_NONE)
-            continue;
-
-        new_rule.then_actions[new_rule.then_count].cap = cap;
-
-        cJSON *act_sub = cJSON_GetObjectItem(act, "subtype");
-        if (act_sub && cJSON_IsString(act_sub))
-        {
-            strncpy(new_rule.then_actions[new_rule.then_count].subtype, act_sub->valuestring,
-                    sizeof(new_rule.then_actions[0].subtype) - 1);
-            new_rule.then_actions[new_rule.then_count].subtype[sizeof(new_rule.then_actions[0].subtype) - 1] = 0;
-        }
-        else
-        {
-            new_rule.then_actions[new_rule.then_count].subtype[0] = 0;
-        }
-
-        new_rule.then_actions[new_rule.then_count].action = (uint8_t)act_act->valueint;
-        new_rule.then_count++;
-    }
-
-    if (new_rule.then_count == 0)
-    {
-        ESP_LOGE(TAG, "No valid actions in 'then' array");
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    // else (опционально)
-    cJSON *else_arr = cJSON_GetObjectItem(rule_json, "else");
-    if (else_arr && cJSON_IsArray(else_arr))
-    {
-        int else_size = cJSON_GetArraySize(else_arr);
-        if (else_size > UM_AUTOMATIONS_MAX_ACTIONS)
-            else_size = UM_AUTOMATIONS_MAX_ACTIONS;
-        new_rule.else_count = 0;
-
-        for (int j = 0; j < else_size; j++)
-        {
-            cJSON *act = cJSON_GetArrayItem(else_arr, j);
-            if (!act)
-                continue;
-
-            cJSON *act_cap = cJSON_GetObjectItem(act, "capability");
-            cJSON *act_act = cJSON_GetObjectItem(act, "action");
-            if (!act_cap || !act_act)
-                continue;
-
-            uint32_t cap = um_capabilities_get_by_name(act_cap->valuestring);
-            if (cap == UM_CAP_NONE)
-                continue;
-
-            new_rule.else_actions[new_rule.else_count].cap = cap;
-
-            cJSON *act_sub = cJSON_GetObjectItem(act, "subtype");
-            if (act_sub && cJSON_IsString(act_sub))
-            {
-                strncpy(new_rule.else_actions[new_rule.else_count].subtype, act_sub->valuestring,
-                        sizeof(new_rule.else_actions[0].subtype) - 1);
-                new_rule.else_actions[new_rule.else_count].subtype[sizeof(new_rule.else_actions[0].subtype) - 1] = 0;
-            }
-            else
-            {
-                new_rule.else_actions[new_rule.else_count].subtype[0] = 0;
-            }
-
-            new_rule.else_actions[new_rule.else_count].action = (uint8_t)act_act->valueint;
-            new_rule.else_count++;
-        }
-    }
-    else
-    {
-        new_rule.else_count = 0;
-    }
-
-    s_rules[s_rule_count++] = new_rule;
-    s_rule_state[s_rule_count - 1] = false;
-    s_rule_has_value[s_rule_count - 1] = false;
-    ESP_LOGI(TAG, "Added rule ID=%d, now %d rules", new_rule.id, s_rule_count);
-
+    if (err != ESP_OK)
+        return err;
     return um_automations_save();
 }
 
 esp_err_t um_automations_remove_rule(uint32_t id)
 {
-    int idx = -1;
-    for (int i = 0; i < s_rule_count; i++)
-    {
-        if (s_rules[i].id == id)
-        {
-            idx = i;
-            break;
-        }
-    }
+    if (!s_lock)
+        return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
 
-    if (idx == -1)
+    bool found = false;
+    for (uint8_t i = 0; i < s_rule_count; i++)
     {
-        ESP_LOGW(TAG, "Rule ID=%d not found", id);
+        if (s_rules[i].id != id)
+            continue;
+        for (uint8_t j = i; j + 1 < s_rule_count; j++)
+            s_rules[j] = s_rules[j + 1];
+        s_rule_count--;
+        clear_all_state();
+        found = true;
+        break;
+    }
+    xSemaphoreGive(s_lock);
+
+    if (!found)
         return ESP_ERR_NOT_FOUND;
-    }
-
-    for (int i = idx; i < s_rule_count - 1; i++)
-    {
-        s_rules[i] = s_rules[i + 1];
-        s_rule_state[i] = s_rule_state[i + 1];
-        s_rule_last_value[i] = s_rule_last_value[i + 1];
-        s_rule_has_value[i] = s_rule_has_value[i + 1];
-    }
-    s_rule_count--;
-
-    ESP_LOGI(TAG, "Removed rule ID=%d, now %d rules", id, s_rule_count);
     return um_automations_save();
 }
 
 esp_err_t um_automations_update_rule(uint32_t id, cJSON *rule_json)
 {
-    int idx = -1;
-    for (int i = 0; i < s_rule_count; i++)
+    if (!s_lock)
+        return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
+    int8_t target = -1;
+    for (uint8_t i = 0; i < s_rule_count; i++)
     {
         if (s_rules[i].id == id)
         {
-            idx = i;
+            target = (int8_t)i;
             break;
         }
     }
-
-    if (idx == -1)
+    if (target < 0)
     {
-        ESP_LOGW(TAG, "Rule ID=%d not found", id);
+        xSemaphoreGive(s_lock);
         return ESP_ERR_NOT_FOUND;
     }
 
-    um_automation_rule_t new_rule = {0};
-    new_rule.id = id;
-
-    // if
-    cJSON *if_obj = cJSON_GetObjectItem(rule_json, "if");
-    if (!if_obj)
-        return ESP_ERR_INVALID_ARG;
-
-    cJSON *cap_json = cJSON_GetObjectItem(if_obj, "capability");
-    cJSON *op_json = cJSON_GetObjectItem(if_obj, "op");
-    cJSON *val_json = cJSON_GetObjectItem(if_obj, "value");
-
-    if (!cap_json || !op_json || !val_json)
-        return ESP_ERR_INVALID_ARG;
-
-    new_rule.condition_cap = um_capabilities_get_by_name(cap_json->valuestring);
-    if (new_rule.condition_cap == UM_CAP_NONE)
-        return ESP_ERR_INVALID_ARG;
-
-    cJSON *subtype_json = cJSON_GetObjectItem(if_obj, "subtype");
-    if (subtype_json && cJSON_IsString(subtype_json))
+    um_automation_rule_t rule;
+    esp_err_t err = parse_rule(rule_json, &rule);
+    if (err == ESP_OK)
     {
-        strncpy(new_rule.condition_subtype, subtype_json->valuestring, sizeof(new_rule.condition_subtype) - 1);
-        new_rule.condition_subtype[sizeof(new_rule.condition_subtype) - 1] = 0;
+        rule.id = id;
+        s_rules[target] = rule;
+        clear_rule_state((uint8_t)target);
     }
-    else
-    {
-        new_rule.condition_subtype[0] = 0;
-    }
+    xSemaphoreGive(s_lock);
 
-    new_rule.op = op_from_string(op_json->valuestring);
-    new_rule.value = val_json->valuedouble;
-
-    cJSON *hyst_json = cJSON_GetObjectItem(if_obj, "hysteresis");
-    new_rule.hysteresis = cJSON_IsNumber(hyst_json) ? hyst_json->valuedouble : 0.0;
-
-    // then
-    cJSON *then_arr = cJSON_GetObjectItem(rule_json, "then");
-    if (!then_arr || !cJSON_IsArray(then_arr))
-        return ESP_ERR_INVALID_ARG;
-
-    int then_size = cJSON_GetArraySize(then_arr);
-    if (then_size > UM_AUTOMATIONS_MAX_ACTIONS)
-        then_size = UM_AUTOMATIONS_MAX_ACTIONS;
-    new_rule.then_count = 0;
-
-    for (int j = 0; j < then_size; j++)
-    {
-        cJSON *act = cJSON_GetArrayItem(then_arr, j);
-        if (!act)
-            continue;
-
-        cJSON *act_cap = cJSON_GetObjectItem(act, "capability");
-        cJSON *act_act = cJSON_GetObjectItem(act, "action");
-        if (!act_cap || !act_act)
-            continue;
-
-        uint32_t cap = um_capabilities_get_by_name(act_cap->valuestring);
-        if (cap == UM_CAP_NONE)
-            continue;
-
-        new_rule.then_actions[new_rule.then_count].cap = cap;
-
-        cJSON *act_sub = cJSON_GetObjectItem(act, "subtype");
-        if (act_sub && cJSON_IsString(act_sub))
-        {
-            strncpy(new_rule.then_actions[new_rule.then_count].subtype, act_sub->valuestring,
-                    sizeof(new_rule.then_actions[0].subtype) - 1);
-            new_rule.then_actions[new_rule.then_count].subtype[sizeof(new_rule.then_actions[0].subtype) - 1] = 0;
-        }
-        else
-        {
-            new_rule.then_actions[new_rule.then_count].subtype[0] = 0;
-        }
-
-        new_rule.then_actions[new_rule.then_count].action = (uint8_t)act_act->valueint;
-        new_rule.then_count++;
-    }
-
-    if (new_rule.then_count == 0)
-        return ESP_ERR_INVALID_ARG;
-
-    // else
-    cJSON *else_arr = cJSON_GetObjectItem(rule_json, "else");
-    if (else_arr && cJSON_IsArray(else_arr))
-    {
-        int else_size = cJSON_GetArraySize(else_arr);
-        if (else_size > UM_AUTOMATIONS_MAX_ACTIONS)
-            else_size = UM_AUTOMATIONS_MAX_ACTIONS;
-        new_rule.else_count = 0;
-
-        for (int j = 0; j < else_size; j++)
-        {
-            cJSON *act = cJSON_GetArrayItem(else_arr, j);
-            if (!act)
-                continue;
-
-            cJSON *act_cap = cJSON_GetObjectItem(act, "capability");
-            cJSON *act_act = cJSON_GetObjectItem(act, "action");
-            if (!act_cap || !act_act)
-                continue;
-
-            uint32_t cap = um_capabilities_get_by_name(act_cap->valuestring);
-            if (cap == UM_CAP_NONE)
-                continue;
-
-            new_rule.else_actions[new_rule.else_count].cap = cap;
-
-            cJSON *act_sub = cJSON_GetObjectItem(act, "subtype");
-            if (act_sub && cJSON_IsString(act_sub))
-            {
-                strncpy(new_rule.else_actions[new_rule.else_count].subtype, act_sub->valuestring,
-                        sizeof(new_rule.else_actions[0].subtype) - 1);
-                new_rule.else_actions[new_rule.else_count].subtype[sizeof(new_rule.else_actions[0].subtype) - 1] = 0;
-            }
-            else
-            {
-                new_rule.else_actions[new_rule.else_count].subtype[0] = 0;
-            }
-
-            new_rule.else_actions[new_rule.else_count].action = (uint8_t)act_act->valueint;
-            new_rule.else_count++;
-        }
-    }
-    else
-    {
-        new_rule.else_count = 0;
-    }
-
-    s_rules[idx] = new_rule;
-    ESP_LOGI(TAG, "Updated rule ID=%d", id);
-
-    if (s_rule_has_value[idx])
-    {
-        // Пересчитываем состояние по последнему значению датчика и новым порогам
-        bool new_state = evaluate_condition(
-            new_rule.op, s_rule_last_value[idx],
-            new_rule.value, new_rule.hysteresis, true);
-        s_rule_state[idx] = new_state;
-        ESP_LOGI(TAG, "Rule %d: recalculated state=%d (last value=%.2f, th=%.2f, hyst=%.2f)",
-                 id, new_state, s_rule_last_value[idx],
-                 new_rule.value, new_rule.hysteresis);
-
-        if (new_state)
-        {
-            for (int j = 0; j < new_rule.then_count; j++)
-            {
-                execute_action(new_rule.then_actions[j].cap,
-                               new_rule.then_actions[j].subtype,
-                               new_rule.then_actions[j].action);
-            }
-        }
-        else if (new_rule.else_count > 0)
-        {
-            for (int j = 0; j < new_rule.else_count; j++)
-            {
-                execute_action(new_rule.else_actions[j].cap,
-                               new_rule.else_actions[j].subtype,
-                               new_rule.else_actions[j].action);
-            }
-        }
-    }
-    else
-    {
-        s_rule_state[idx] = false;
-    }
-
+    if (err != ESP_OK)
+        return err;
     return um_automations_save();
 }
 
 char *um_automations_get_config_json(void)
 {
-    cJSON *root = cJSON_CreateArray();
+    if (!s_lock)
+        return NULL;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return NULL;
+    cJSON *root = build_rules_json_locked();
+    xSemaphoreGive(s_lock);
     if (!root)
         return NULL;
-
-    for (int i = 0; i < s_rule_count; i++)
-    {
-        um_automation_rule_t *r = &s_rules[i];
-        cJSON *rule_obj = cJSON_CreateObject();
-        if (!rule_obj)
-            continue;
-
-        cJSON_AddNumberToObject(rule_obj, "id", r->id);
-
-        cJSON *if_obj = cJSON_CreateObject();
-        cJSON_AddStringToObject(if_obj, "capability", um_capabilities_get_name(r->condition_cap));
-        if (strlen(r->condition_subtype) > 0)
-        {
-            cJSON_AddStringToObject(if_obj, "subtype", r->condition_subtype);
-        }
-        cJSON_AddStringToObject(if_obj, "op", op_to_string(r->op));
-        cJSON_AddNumberToObject(if_obj, "value", r->value);
-        cJSON_AddNumberToObject(if_obj, "hysteresis", r->hysteresis);
-        cJSON_AddItemToObject(rule_obj, "if", if_obj);
-
-        cJSON *then_arr = cJSON_CreateArray();
-        for (int j = 0; j < r->then_count; j++)
-        {
-            cJSON *act = cJSON_CreateObject();
-            cJSON_AddStringToObject(act, "capability", um_capabilities_get_name(r->then_actions[j].cap));
-            if (strlen(r->then_actions[j].subtype))
-                cJSON_AddStringToObject(act, "subtype", r->then_actions[j].subtype);
-            cJSON_AddNumberToObject(act, "action", r->then_actions[j].action);
-            cJSON_AddItemToArray(then_arr, act);
-        }
-        cJSON_AddItemToObject(rule_obj, "then", then_arr);
-
-        if (r->else_count > 0)
-        {
-            cJSON *else_arr = cJSON_CreateArray();
-            for (int j = 0; j < r->else_count; j++)
-            {
-                cJSON *act = cJSON_CreateObject();
-                cJSON_AddStringToObject(act, "capability", um_capabilities_get_name(r->else_actions[j].cap));
-                if (strlen(r->else_actions[j].subtype))
-                    cJSON_AddStringToObject(act, "subtype", r->else_actions[j].subtype);
-                cJSON_AddNumberToObject(act, "action", r->else_actions[j].action);
-                cJSON_AddItemToArray(else_arr, act);
-            }
-            cJSON_AddItemToObject(rule_obj, "else", else_arr);
-        }
-
-        cJSON_AddItemToArray(root, rule_obj);
-    }
-
-    char *json_str = cJSON_PrintUnformatted(root);
+    char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
-    return json_str;
-}
-
-esp_err_t um_automations_init(void)
-{
-    esp_err_t err = load_rules_from_file();
-    if (err != ESP_OK)
-    {
-        ESP_LOGW(TAG, "No existing rules, starting fresh");
-        s_rule_count = 0;
-    }
-
-    err = um_event_subscribe(UMNI_EVENT_SENSOR_CHANGED, automations_event_handler, NULL);
-    if (err != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Failed to subscribe to sensor events");
-    }
-
-    ESP_LOGI(TAG, "Automations module initialized with %d rules", s_rule_count);
-    return ESP_OK;
+    return json;
 }

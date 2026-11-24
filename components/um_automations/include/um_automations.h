@@ -11,8 +11,11 @@ extern "C"
 {
 #endif
 
-#define UM_AUTOMATIONS_MAX_RULES 20  // Максимум правил
-#define UM_AUTOMATIONS_MAX_ACTIONS 5 // Максимум действий на правило
+#define UM_AUTOMATIONS_MAX_RULES 20   // Максимум правил
+#define UM_AUTOMATIONS_MAX_ACTIONS 5  // Максимум действий на правило
+#define UM_AUTOMATIONS_MAX_TERMS 4    // Максимум условий в any/all
+#define UM_AUTOMATIONS_MAX_PEERS 8    //Peer-ов, используемых в автоматизациях
+#define UM_AUTOMATIONS_PEER_ID_MAX 32 // Длина ID устройства
 
     typedef enum
     {
@@ -23,35 +26,51 @@ extern "C"
         UM_AUTO_OP_LESS_EQUAL
     } um_automation_op_t;
 
+    /**
+     * Одно условие. peer_idx == 0 означает локальное устройство,
+     * иначе — индекс в таблице peer-ов автоматизаций.
+     */
     typedef struct
     {
-        uint32_t id;                // Идентификатор правила
-        uint32_t condition_cap;     // UM_CAP_* (ntc1, onewire, rf433, opentherm)
-        char condition_subtype[32]; // Опционально: serial для onewire/rf433, "ch"/"dhw" для opentherm
-        um_automation_op_t op;      // Оператор сравнения
-        double value;               // Пороговое значение
-        double hysteresis;          // Порог гистерезиса, 0 = выключен
-        // Действия THEN
+        uint8_t peer_idx;
+        uint32_t cap;               // UM_CAP_*
+        char subtype[32];           // serial onewire, "ch"/"dhw" и т.д.
+        um_automation_op_t op;
+        float value;                // Пороговое значение
+        float hysteresis;           // Гистерезис, 0 = выключен
+    } um_automation_term_t;
+
+    /** Условие правила: ровно один из режимов any (ИЛИ) или all (И). */
+    typedef struct
+    {
+        bool use_or;                // true = any, false = all
+        uint8_t term_count;
+        um_automation_term_t terms[UM_AUTOMATIONS_MAX_TERMS];
+    } um_automation_condition_t;
+
+    /** Действие в then/else. peer_idx == 0 — локальное устройство. */
+    typedef struct
+    {
+        uint32_t cap;               // UM_CAP_*
+        char subtype[8];            // "ch" / "dhw" для opentherm
+        uint8_t action;             // 0 или 1
+        uint8_t peer_idx;           // 0 = локально
+    } um_automation_action_t;
+
+    typedef struct
+    {
+        uint32_t id;
+        um_automation_condition_t condition;
         uint8_t then_count;
-        struct
-        {
-            uint32_t cap;    // UM_CAP_* (out1, oc1, opentherm)
-            char subtype[8]; // Для opentherm: "ch" или "dhw", иначе пусто
-            uint8_t action;  // 0 или 1
-        } then_actions[UM_AUTOMATIONS_MAX_ACTIONS];
-        // Действия ELSE
+        um_automation_action_t then_actions[UM_AUTOMATIONS_MAX_ACTIONS];
         uint8_t else_count;
-        struct
-        {
-            uint32_t cap;
-            char subtype[8];
-            uint8_t action;
-        } else_actions[UM_AUTOMATIONS_MAX_ACTIONS];
+        um_automation_action_t else_actions[UM_AUTOMATIONS_MAX_ACTIONS];
     } um_automation_rule_t;
 
     /**
-     * @brief Инициализация модуля автоматизаций
-     *        Загружает правила из файла, подписывается на события.
+     * @brief Инициализация модуля автоматизаций.
+     *        Загружает правила, подписывается на события и запускает
+     *        фоновые задачи для peer-действий и peer-датчиков.
      * @return ESP_OK или код ошибки
      */
     esp_err_t um_automations_init(void);
@@ -68,7 +87,7 @@ extern "C"
 
     /**
      * @brief Добавить новое правило из JSON-объекта
-     * @param rule_json JSON с полями: if, then, (else)
+     * @param rule_json JSON с полями if (any|all), then и необязательным else
      * @return ESP_OK или код ошибки
      */
     esp_err_t um_automations_add_rule(cJSON *rule_json);

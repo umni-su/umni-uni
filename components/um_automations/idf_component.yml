@@ -22,7 +22,10 @@ dependencies:
   um_opencollectors:
     path: ../um_opencollectors
     version: "*"
-  
+  um_trust:
+    path: ../um_trust
+    version: "*"
+
 description: UMNI automations component
 license: MIT
 version: 1.0.0

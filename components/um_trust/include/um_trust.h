@@ -131,6 +131,34 @@ extern "C"
                                  const char *body,
                                  char **resp_out);
 
+    /**
+     * @brief Выполнить действие на доверенном устройстве.
+     *
+     * Маппит UM_CAP_* на /api/switch (outN, ocN) или /api/settings
+     * (opentherm ch/dw). Права проверяются целевым устройством.
+     */
+    esp_err_t um_trust_peer_execute_action(const char *peer_id,
+                                           uint32_t cap,
+                                           const char *subtype,
+                                           uint8_t action);
+
+    /**
+     * @brief Прочитать числовое/булево состояние датчика доверенного устройства.
+     *
+     * Запрашивает peer: POST /api/state {"capability":"..."} и достаёт
+     * значение из data.state. Для onewire subtype — serial датчика.
+     *
+     * @param[out] out_value Числовое значение (bool приводится к 1/0)
+     * @param[out] out_bool  true, если исходное значение булево
+     * @param[out] out_age_ms Возраст ответа (сейчас всегда 0)
+     */
+    esp_err_t um_trust_peer_read_sensor(const char *peer_id,
+                                        const char *capability,
+                                        const char *subtype,
+                                        float *out_value,
+                                        bool *out_bool,
+                                        int64_t *out_age_ms);
+
     /* === Web-server handlers === */
     esp_err_t um_trust_ws_pairs_list(httpd_req_t *req, cJSON **out);
     esp_err_t um_trust_ws_pair_generate(httpd_req_t *req, cJSON *in, cJSON **out);

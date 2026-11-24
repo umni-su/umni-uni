@@ -8,6 +8,7 @@
 #define UM_EVENTS_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "esp_event.h"
 
 #ifdef __cplusplus
@@ -46,7 +47,9 @@ extern "C"
         UMNI_EVENT_OUTPUT_CHANGED,
         UMNI_EVENT_INPUT_CHANGED,
         UMNI_EVENT_OPENCOLLECTOR_CHANGED,
-        UM_EVENT_RF433_SCAN
+        UM_EVENT_RF433_SCAN,
+        UMNI_EVENT_PEER_SENSOR_CHANGED,  // значение датчика доверенного устройства
+        UMNI_EVENT_PEER_UNAVAILABLE      // задел под push/syslog (пока без подписчика)
 
     } umn_event_id_t;
 
@@ -58,6 +61,27 @@ extern "C"
         const char *serial;
         bool use_webhooks; // отправлять ли webhooks при публикации события в publisher
     } um_event_sensor_payload_t;
+
+    /** Данные датчика, полученные с доверенного устройства. */
+    typedef struct
+    {
+        char peer_id[32];
+        uint8_t capability;
+        char subtype[32];
+        float value;
+        bool is_bool;
+        int64_t age_ms; // возраст значения на момент публикации
+    } um_event_peer_sensor_payload_t;
+
+    /** Ошибка/op-timeout доверенного устройства (задел под уведомления). */
+    typedef struct
+    {
+        char peer_id[32];
+        uint8_t capability;
+        char subtype[32];
+        int err;
+        int64_t age_ms;
+    } um_event_peer_unavailable_payload_t;
 
     /**
      * @brief Event handler function type

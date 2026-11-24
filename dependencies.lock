@@ -26,25 +26,14 @@ dependencies:
     - esp32s3
     version: 1.2.8
   esp-idf-lib/esp_idf_lib_helpers:
-    component_hash: 689853bb8993434f9556af0f2816e808bf77b5d22100144b21f3519993daf237
+    component_hash: 2b46288d7500846fe9f5ca7bfa2597067de9e38d94fb0d6ff834639ab02734ba
     dependencies: []
     source:
       registry_url: https://components.espressif.com
       type: service
-    targets:
-    - esp32
-    - esp32c2
-    - esp32c3
-    - esp32c5
-    - esp32c6
-    - esp32c61
-    - esp32h2
-    - esp32p4
-    - esp32s2
-    - esp32s3
-    version: 1.4.0
+    version: 1.4.2
   esp-idf-lib/i2cdev:
-    component_hash: ad8981cc64533dcaced5107d72e42bcebe79345e194e82795792af531b300ce3
+    component_hash: 7150a8f2d17412ff5822570f7ee72190ea58f15a94fdbb0e08c527615b9edf73
     dependencies:
     - name: esp-idf-lib/esp_idf_lib_helpers
       registry_url: https://components.espressif.com
@@ -53,20 +42,9 @@ dependencies:
     source:
       registry_url: https://components.espressif.com
       type: service
-    targets:
-    - esp32
-    - esp32c2
-    - esp32c3
-    - esp32c5
-    - esp32c6
-    - esp32c61
-    - esp32h2
-    - esp32p4
-    - esp32s2
-    - esp32s3
-    version: 2.1.2
+    version: 2.2.2
   esp-idf-lib/onewire:
-    component_hash: d98263e9ab1206caf9bd255652cfd1e7d43524de58a32bc17afe43a425c1674e
+    component_hash: 846930bccd505c75c4447e536b02345a4ea1b93cce144d4c6565cb06e8100051
     dependencies:
     - name: esp-idf-lib/esp_idf_lib_helpers
       registry_url: https://components.espressif.com
@@ -75,20 +53,9 @@ dependencies:
     source:
       registry_url: https://components.espressif.com/
       type: service
-    targets:
-    - esp32
-    - esp32c2
-    - esp32c3
-    - esp32c5
-    - esp32c6
-    - esp32c61
-    - esp32h2
-    - esp32p4
-    - esp32s2
-    - esp32s3
-    version: 1.1.0
+    version: 1.2.1
   esp-idf-lib/pcf8574:
-    component_hash: 59283ee5b234c85c3e217c45c4d2bebe6d55b2371d8a85c97d5faefe3943e82f
+    component_hash: aa67c4d313cca85b3d4b55451bbb50c624fdf99e9c962d80a829d4cff8c5743b
     dependencies:
     - name: esp-idf-lib/esp_idf_lib_helpers
       registry_url: https://components.espressif.com
@@ -101,18 +68,7 @@ dependencies:
     source:
       registry_url: https://components.espressif.com/
       type: service
-    targets:
-    - esp32
-    - esp32c2
-    - esp32c3
-    - esp32c5
-    - esp32c6
-    - esp32c61
-    - esp32h2
-    - esp32p4
-    - esp32s2
-    - esp32s3
-    version: 1.0.10
+    version: 1.0.11
   espressif/cjson:
     component_hash: e788323270d90738662d66fffa910bfe1fba019bba087f01557e70c40485b469
     dependencies:
@@ -479,6 +435,6 @@ direct_dependencies:
 - um_store
 - um_trust
 - um_wifi
-manifest_hash: 9ebeb55fdc6e202df20650644e2939c6ef349a7d091a3bf5148c4869aaf29149
+manifest_hash: 946f6465d3e4db8d0afc98ed2d3ca55b7ac5ec178dbe146ad84a87ec0e462c6a
 target: esp32
 version: 3.0.0

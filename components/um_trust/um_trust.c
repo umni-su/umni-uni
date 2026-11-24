@@ -1395,6 +1395,201 @@ esp_err_t um_trust_call_peer(const char *peer_id,
 }
 
 /* =====================================================================
+   Хелперы для автоматизаций: действия и чтение состояния peer
+   ===================================================================== */
+
+static void peer_json_value_to_float(cJSON *v, float *out, bool *is_bool)
+{
+    if (is_bool)
+        *is_bool = false;
+    if (!v || !out)
+        return;
+    if (cJSON_IsNumber(v))
+    {
+        *out = (float)v->valuedouble;
+    }
+    else if (cJSON_IsBool(v))
+    {
+        *out = cJSON_IsTrue(v) ? 1.0f : 0.0f;
+        if (is_bool)
+            *is_bool = true;
+    }
+}
+
+esp_err_t um_trust_peer_execute_action(const char *peer_id,
+                                       uint32_t cap,
+                                       const char *subtype,
+                                       uint8_t action)
+{
+    if (!peer_id || peer_id[0] == 0)
+        return ESP_ERR_INVALID_ARG;
+
+    bool level = action != 0;
+    const char *path = NULL;
+    cJSON *root = cJSON_CreateObject();
+    if (!root)
+        return ESP_ERR_NO_MEM;
+
+    if (cap >= UM_CAP_OUT1 && cap <= UM_CAP_OUT8)
+    {
+        path = "/api/switch";
+        cJSON_AddStringToObject(root, "mode", "outputs");
+        cJSON_AddNumberToObject(root, "index", (int)(cap - UM_CAP_OUT1 + 1));
+        cJSON_AddBoolToObject(root, "level", level);
+    }
+    else if (cap >= UM_CAP_OC1 && cap <= UM_CAP_OC2)
+    {
+        path = "/api/switch";
+        cJSON_AddStringToObject(root, "mode", "opencollectors");
+        cJSON_AddNumberToObject(root, "index", (int)(cap - UM_CAP_OC1 + 1));
+        cJSON_AddBoolToObject(root, "level", level);
+    }
+    else if (cap == UM_CAP_OPENTHERM)
+    {
+        if (!subtype)
+        {
+            cJSON_Delete(root);
+            return ESP_ERR_INVALID_ARG;
+        }
+        cJSON *values = cJSON_CreateObject();
+        if (!values)
+        {
+            cJSON_Delete(root);
+            return ESP_ERR_NO_MEM;
+        }
+        if (strcmp(subtype, "ch") == 0)
+            cJSON_AddBoolToObject(values, "ch_en", level);
+        else if (strcmp(subtype, "dhw") == 0)
+            cJSON_AddBoolToObject(values, "dhw_en", level);
+        else
+        {
+            cJSON_Delete(values);
+            cJSON_Delete(root);
+            return ESP_ERR_INVALID_ARG;
+        }
+        path = "/api/settings";
+        cJSON_AddStringToObject(root, "setting", "opentherm");
+        cJSON_AddItemToObject(root, "values", values);
+    }
+    else
+    {
+        ESP_LOGW(TAG, "Peer action capability %s is not executable",
+                 um_capabilities_get_name((um_capability_t)cap));
+        cJSON_Delete(root);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body)
+        return ESP_ERR_NO_MEM;
+
+    char *resp = NULL;
+    esp_err_t err = um_trust_call_peer(peer_id, "POST", path, body, &resp);
+    free(resp);
+    free(body);
+
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "Peer %s action %s failed: %s",
+                 peer_id, um_capabilities_get_name((um_capability_t)cap),
+                 esp_err_to_name(err));
+    return err;
+}
+
+esp_err_t um_trust_peer_read_sensor(const char *peer_id,
+                                    const char *capability,
+                                    const char *subtype,
+                                    float *out_value,
+                                    bool *out_bool,
+                                    int64_t *out_age_ms)
+{
+    if (!peer_id || !capability || !out_value)
+        return ESP_ERR_INVALID_ARG;
+    if (out_bool)
+        *out_bool = false;
+    if (out_age_ms)
+        *out_age_ms = 0;
+
+    cJSON *req = cJSON_CreateObject();
+    if (!req)
+        return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(req, "capability", capability);
+    char *body = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+    if (!body)
+        return ESP_ERR_NO_MEM;
+
+    char *resp = NULL;
+    esp_err_t err = um_trust_call_peer(peer_id, "POST", "/api/state", body, &resp);
+    free(body);
+    if (err != ESP_OK || !resp)
+    {
+        free(resp);
+        return err == ESP_OK ? ESP_ERR_INVALID_RESPONSE : err;
+    }
+
+    cJSON *root = cJSON_Parse(resp);
+    free(resp);
+    if (!root)
+        return ESP_ERR_INVALID_RESPONSE;
+
+    cJSON *data = cJSON_GetObjectItem(root, "data");
+    if (!data)
+        data = root;
+    cJSON *state = cJSON_GetObjectItem(data, "state");
+    if (!state)
+    {
+        cJSON_Delete(root);
+        ESP_LOGW(TAG, "Peer %s state response has no 'state' field", peer_id);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    bool ok = false;
+    if (cJSON_IsArray(state) && subtype && subtype[0])
+    {
+        for (cJSON *item = state->child; item; item = item->next)
+        {
+            cJSON *serial = cJSON_GetObjectItem(item, "serial");
+            if (!cJSON_IsString(serial) || strcmp(serial->valuestring, subtype) != 0)
+                continue;
+            cJSON *v = cJSON_GetObjectItem(item, "value");
+            if (!cJSON_IsNumber(v) && !cJSON_IsBool(v))
+                v = cJSON_GetObjectItem(item, "temp");
+            peer_json_value_to_float(v, out_value, out_bool);
+            ok = (v != NULL);
+            break;
+        }
+    }
+    else if (cJSON_IsObject(state))
+    {
+        cJSON *v = NULL;
+        if (subtype && subtype[0])
+        {
+            if (strcmp(subtype, "ch") == 0)
+                v = cJSON_GetObjectItem(state, "ch_en");
+            else if (strcmp(subtype, "dhw") == 0)
+                v = cJSON_GetObjectItem(state, "dhw_en");
+        }
+        if (!v)
+            v = cJSON_GetObjectItem(state, "value");
+        if (v)
+        {
+            peer_json_value_to_float(v, out_value, out_bool);
+            ok = true;
+        }
+    }
+
+    cJSON_Delete(root);
+    if (!ok)
+    {
+        ESP_LOGW(TAG, "Peer %s state has no value for capability=%s subtype=%s",
+                 peer_id, capability, subtype ? subtype : "");
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
+}
+
+/* =====================================================================
    Web-server handlers for /api/trust endpoints
    ===================================================================== */
 static cJSON *peer_to_json(const um_trust_peer_t *p)
