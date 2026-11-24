@@ -75,10 +75,12 @@ esp_err_t um_capabilities_init(void)
     s_enabled_count++;
 #endif
 #if UM_FEATURE_ENABLED(AI1)
-    s_enabled_count++;
+    // ai1 и adc1 — два имени одного канала (второе используется в trust/API)
+    s_enabled_count += 2;
 #endif
 #if UM_FEATURE_ENABLED(AI2)
-    s_enabled_count++;
+    // ai2 и adc2 — два имени одного канала (второе используется в trust/API)
+    s_enabled_count += 2;
 #endif
 #if UM_FEATURE_ENABLED(OPENCOLLECTORS)
     s_enabled_count++;
@@ -275,11 +277,25 @@ esp_err_t um_capabilities_init(void)
     s_enabled_capabilities[index].mask = CAP_MASK(UM_CAP_AI1);
     s_enabled_mask |= CAP_MASK(UM_CAP_AI1);
     index++;
+
+    // Алиас для REST/trust: канал ADC №1
+    s_enabled_capabilities[index].cap = UM_CAP_AI1;
+    s_enabled_capabilities[index].name = "adc1";
+    s_enabled_capabilities[index].mask = CAP_MASK(UM_CAP_AI1);
+    s_enabled_mask |= CAP_MASK(UM_CAP_AI1);
+    index++;
 #endif
 
 #if UM_FEATURE_ENABLED(AI2)
     s_enabled_capabilities[index].cap = UM_CAP_AI2;
     s_enabled_capabilities[index].name = "ai2";
+    s_enabled_capabilities[index].mask = CAP_MASK(UM_CAP_AI2);
+    s_enabled_mask |= CAP_MASK(UM_CAP_AI2);
+    index++;
+
+    // Алиас для REST/trust: канал ADC №2
+    s_enabled_capabilities[index].cap = UM_CAP_AI2;
+    s_enabled_capabilities[index].name = "adc2";
     s_enabled_capabilities[index].mask = CAP_MASK(UM_CAP_AI2);
     s_enabled_mask |= CAP_MASK(UM_CAP_AI2);
     index++;

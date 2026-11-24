@@ -7,7 +7,7 @@
 - ✅ Попарная (mesh) модель доверия между устройствами
 - ✅ Сопряжение по одноразовому коду (PSK, base32, TTL 5 минут)
 - ✅ HMAC-SHA256 подпись запросов + защита от replay (nonce) и от подмены времени (±60 с)
-- ✅ Разграничение прав по capability (`adc`, `ntc`, `onewire`, `opentherm`, `in`, `out`, `oc`, `rf433`, `buzzer`)
+- ✅ Разграничение прав по capability (`inp1…6`, `out1…8`, `ntc1…2`, `adc1…2`, `oc1…2`, `onewire`, `rf433`, `opentherm`, `buzzer`)
 - ✅ Определение IP peer'а по `device_id` через mDNS (`_umni_api._tcp`) с кэшем адреса
 - ✅ Хранение конфигурации в `/spiffs/trust.json` с автосохранением
 - ✅ Взаимный handshake при сопряжении (обе стороны добавляют друг друга)
@@ -156,17 +156,25 @@ B сохраняет A как peer с общим секретом, затем с
 
 ### Набор прав (capability)
 
-| Право (строка) | Что разрешает peer-устройству                                                                             |
-| -------------- | --------------------------------------------------------------------------------------------------------- |
-| `out`          | Управлять цифровыми выходами: `POST /api/switch` (`mode:outputs`), `POST /api/state` (`capability: outN`) |
-| `oc`           | Управлять открытыми коллекторами: `POST /api/switch` (`mode:opencollectors`)                              |
-| `in`           | Читать цифровые входы: `GET /api/conf?section=inputs`                                                     |
-| `adc`          | Читать АЦП: `GET /api/conf?section=adc` или `?section=ai`                                                 |
-| `ntc`          | Читать NTC-датчики: `GET /api/conf?section=ntc`                                                           |
-| `onewire`      | Читать 1-Wire: `GET /api/conf?section=onewire`                                                            |
-| `rf433`        | Сканировать RF433: `POST /api/rf/scan`                                                                    |
-| `buzzer`       | Гудить:`POST /api/beep`                                                                                   |
-| `opentherm`    | (зарезервировано, пока не применяется в `um_trust_enforce`)                                               |
+Право — это **имя capability из `um_capabilities.c`**. Строки `in`, `out`, `adc`, `oc`
+больше не принимаются: используйте конкретные каналы. Исключение — групповые секции
+`inputs`/`outputs` (только для `GET /api/conf`) и широкие capability `ntc`, `ai`,
+`onewire`, `rf433`, `opentherm`, `buzzer`.
+
+| Право (строка) | Что разрешает peer-устройству |
+| -------------- | ----------------------------- |
+| `inp1` … `inp6` | `POST /api/state` (`capability: inpN`) и `GET /api/conf?section=inpN` |
+| `out1` … `out8` | `POST /api/switch` (`mode:outputs`, `index:N`), `POST /api/state` (`capability: outN`) |
+| `ntc1`, `ntc2` | `POST /api/state` (`capability: ntcN`), `GET /api/conf?section=ntcN` |
+| `adc1`, `adc2` | `POST /api/state` (`capability: adcN`), `GET /api/conf?section=adcN`; алиас существующих `ai1`, `ai2` |
+| `ai1`, `ai2`   | То же, что `adc1`/`adc2` (внутреннее имя capability) |
+| `oc1`, `oc2`   | `POST /api/switch` (`mode:opencollectors`, `index:N`) |
+| `inputs`, `outputs` | `GET /api/conf?section=inputs` / `?section=outputs` (групповые настройки) |
+| `ntc`, `ai`    | `GET /api/conf?section=ntc` / `?section=ai` (все каналы) |
+| `onewire`      | `POST /api/state` (`capability: onewire`), `GET /api/conf?section=onewire` |
+| `rf433`        | `POST /api/rf/scan` |
+| `buzzer`       | `POST /api/beep` |
+| `opentherm`    | `POST /api/state` (`capability: opentherm`) |
 
 ### Как выдаются права (устройство A разрешает B)
 
@@ -178,15 +186,15 @@ Content-Type: application/json
 {
   "id": "umni-b",
   "name": "Котельная B",
-  "permissions": ["out", "adc", "ntc"]
+  "permissions": ["out1", "out2", "adc1", "ntc1"]
 }
 
--> {"success":true,"data":{"id":"umni-b","name":"Котельная B","permissions":["out","adc","ntc"],...}}
+-> {"success":true,"data":{"id":"umni-b","name":"Котельная B","permissions":["out1","out2","adc1","ntc1"],...}}
 ```
 
-После этого устройство B, подписывая запрос своим shared-секретом, может вызывать на A только те эндпоинты, которые покрываются правами `out`, `adc`, `ntc`.
+После этого устройство B, подписывая запрос своим shared-секретом, может вызывать на A только те эндпоинты, которые покрываются правами `out1`, `out2`, `adc1`, `ntc1`.
 
-Права хранятся в массиве `permissions` peer-а (макс. `UM_TRUST_PERMS_MAX = 16` строк, каждая до `UM_TRUST_PERM_LEN_MAX = 24` символов).
+Права хранятся в массиве `permissions` peer-а (макс. `UM_TRUST_PERMS_MAX = 24` строки, каждая до `UM_TRUST_PERM_LEN_MAX = 24` символов). Лимит увеличен с 16, чтобы вместить `inp1…6`, `out1…8`, `ntc1…2`, `adc1…2` и широкие capability одновременно.
 
 ## Управление состоянием и переключение (state / switch)
 
@@ -201,11 +209,11 @@ Content-Type: application/json
 
 {
   "id": "umni-b",
-  "capability": "ntc"
+  "capability": "ntc1"
 }
 ```
 
-Внутри устройство-инициатор вызывает `peer: POST /api/state {"capability":"ntc"}` с подписью. Peer проверяет `um_trust_peer_has(инициатор, "ntc")` — если права есть, возвращает состояние.
+Внутри устройство-инициатор вызывает `peer: POST /api/state {"capability":"ntc1"}` с подписью. Peer проверяет `um_trust_peer_has(инициатор, "ntc1")` — если права есть, возвращает состояние. Для `inpN`/`outN` теперь тоже работает: `/api/state` возвращает `{"state":{"value":true|false}}`.
 
 ### Переключение выхода у peer
 
@@ -222,9 +230,38 @@ Content-Type: application/json
 }
 ```
 
-Внутри вызывается `peer: POST /api/switch {"mode":"outputs","index":1,"level":true}`. Peer проверяет право `out` (для `mode:outputs`) или `oc` (для `mode:opencollectors`).
+Внутри вызывается `peer: POST /api/switch {"mode":"outputs","index":1,"level":true}`. Peer проверяет конкретное право `out1` (для `mode:outputs, index:1`) или `oc1` (для `mode:opencollectors, index:1`). Общие права `out`/`oc` больше не используются.
 
 `index` — 1-based (в коде `um_dio_set_output(idx-1, lvl)`).
+
+### Котёл и RF433 через peer
+
+Конфигурация котла задаётся через уже существующий `POST /api/settings` с секцией `opentherm`. Прокси `um_trust` сам оборачивает переданные поля в `{"setting":"opentherm","values":{...}}` — отдельного `/api/opentherm` нет.
+
+Для peer-доступа используйте прокси (права `opentherm` / `rf433` выдаются на целевом устройстве):
+
+```bat
+curl -s -X POST http://192.168.88.179/api/trust/peer/opentherm -H "Authorization: Bearer Sa27za11NOV" -H "Content-Type: application/json" -d "{\"id\":\"umni-4803a0\",\"ch_en\":true,\"ch_sp\":60}"
+curl -s -X POST http://192.168.88.179/api/trust/peer/rf/scan -H "Authorization: Bearer Sa27za11NOV" -H "Content-Type: application/json" -d "{\"id\":\"umni-4803a0\",\"mode\":true}"
+```
+
+Можно также передать уже готовый объект `values`:
+
+```bat
+curl -s -X POST http://192.168.88.179/api/trust/peer/opentherm -H "Authorization: Bearer Sa27za11NOV" -H "Content-Type: application/json" -d "{\"id\":\"umni-4803a0\",\"values\":{\"ch_en\":true,\"ch_sp\":60}}"
+```
+
+На целевом устройстве проверяется право `opentherm` только для секции `opentherm`; все остальные секции `/api/settings` для peer по-прежнему запрещены.
+
+### Задержка peer-запросов
+
+`um_trust_call_peer()` сначала берёт последний известный IP из кэша (свежесть `UM_TRUST_IP_TTL_MS = 5 мин`), поэтому повторные вызовы не ждут mDNS. Принудительный `mdns_query_ptr` (до 2 с) выполняется только если кэш отсутствует/устарел **или** первая попытка завершилась ошибкой — тогда делается одна повторная попытка. Фоновый таймер `um_trust` обновляет адреса раз в 5 минут.
+
+В логах виден разбор задержки:
+
+```
+I (...) um_trust: Peer umni-4803a0 /api/state resolve=0 ms, http=12 ms, body=234 bytes (HTTP 200)
+```
 
 ## Удаление trusted device (unpair)
 
@@ -249,22 +286,24 @@ Authorization: Bearer <токен устройства-владельца>
 | DELETE | `/api/trust/peer?id=<id>`  | **local**            | —                                    | Удалить доверенное устройство                                                                |
 | POST   | `/api/trust/peer/state`    | **local**            | `{"id","capability"}`                | Запросить состояние capability у peer (вызов peer: `/api/state`)                             |
 | POST   | `/api/trust/peer/switch`   | **local**            | `{"id","mode","index","level"}`      | Переключить выход/OC у peer (вызов peer: `/api/switch`)                                      |
+| POST   | `/api/trust/peer/opentherm`| **local**            | `{"id","ch_en"?,"ch_sp"?,"dhw_en"?,"dhw_sp"?,"mod"?,"otc_en"?,...}` | Изменить уставки котла у peer (вызов peer: `/api/settings`, секция `opentherm`, право `opentherm`) |
+| POST   | `/api/trust/peer/rf/scan`  | **local**            | `{"id","mode"}`                      | Управление сканированием RF433 у peer (вызов peer: `/api/rf/scan`, право `rf433`)            |
 
-> **Важно:** все эндпоинты `/api/trust/*` кроме `/api/trust/confirm` доступны **только локальному админу** (Bearer или Admin-HMAC). Peer-устройство не может спискать пары, менять права или удалять устройства — вернёт `403 Forbidden`. `/api/trust/confirm` Special-case: вызывается только внутри handshake пары, enforce не применяется.
+> **Важно:** все эндпоинты `/api/trust/*` кроме `/api/trust/confirm` доступны **только локальному админу** (Bearer или Admin-HMAC). Peer-устройство не может просматривать пары, менять права или удалять устройства — вернёт `403 Forbidden`. `/api/trust/confirm` — частный случай: вызывается только внутри handshake пары, enforce не применяется.
 
 Примеры ответов:
 
 ```
 GET /api/trust/pairs
 -> {"success":true,"data":[
-  {"id":"umni-b","name":"Котельная B","permissions":["out","adc"],"last_ip":"192.168.1.42","last_seen_ms":1719000000000,"created_at_ms":1718900000000}
+  {"id":"umni-b","name":"Котельная B","permissions":["out1","adc1"],"last_ip":"192.168.1.42","last_seen_ms":1719000000000,"created_at_ms":1718900000000}
 ]}
 
 PUT /api/trust/peer
--> {"success":true,"data":{"id":"umni-b","permissions":["out","adc","ntc"]}}
+-> {"success":true,"data":{"id":"umni-b","permissions":["out1","adc1","ntc1"]}}
 ```
 
-## Порядок выдачи прав — tabela ответственности
+## Порядок выдачи прав — таблица ответственности
 
 | Этап                            | Кто действует   | На каком устройстве     | Какое действие                                                  | Права peer                                                    |
 | ------------------------------- | --------------- | ----------------------- | --------------------------------------------------------------- | ------------------------------------------------------------- |
@@ -341,7 +380,7 @@ esp_err_t um_trust_ws_pairs_list, um_trust_ws_pair_generate, um_trust_ws_pair_co
       "id": "umni-b",
       "name": "Котельная B",
       "secret": "<hex 64 символов>",
-      "permissions": ["out", "adc"],
+      "permissions": ["out1", "adc1"],
       "last_ip": "192.168.1.42",
       "last_port": 80,
       "last_seen_ms": 1719000000000,

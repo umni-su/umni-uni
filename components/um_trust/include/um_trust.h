@@ -15,7 +15,7 @@ extern "C"
 #define UM_TRUST_SECRET_LEN 32
 #define UM_TRUST_ID_MAX 32
 #define UM_TRUST_NAME_MAX 64
-#define UM_TRUST_PERMS_MAX 16
+#define UM_TRUST_PERMS_MAX 24
 #define UM_TRUST_PERM_LEN_MAX 24
 #define UM_TRUST_IP_LEN 16
 #define UM_TRUST_SIG_HEX_LEN (32 * 2 + 1)
@@ -140,6 +140,8 @@ extern "C"
     esp_err_t um_trust_ws_peer_update(httpd_req_t *req, cJSON *in, cJSON **out);
     esp_err_t um_trust_ws_peer_state(httpd_req_t *req, cJSON *in, cJSON **out);
     esp_err_t um_trust_ws_peer_switch(httpd_req_t *req, cJSON *in, cJSON **out);
+    esp_err_t um_trust_ws_peer_opentherm(httpd_req_t *req, cJSON *in, cJSON **out);
+    esp_err_t um_trust_ws_peer_rf_scan(httpd_req_t *req, cJSON *in, cJSON **out);
 
 #ifdef __cplusplus
 }

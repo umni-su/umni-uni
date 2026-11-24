@@ -19,7 +19,7 @@ Authorization: Bearer <токен>
     {
       "id": "umni-b",
       "name": "Котельная B",
-      "permissions": ["out", "adc"],
+      "permissions": ["out1", "adc1"],
       "last_ip": "192.168.1.42",
       "last_port": 80,
       "last_seen_ms": 1719000000000,
@@ -102,7 +102,7 @@ Content-Type: application/json
 {
   "id": "umni-b",
   "name": "Котельная B",
-  "permissions": ["out", "adc", "ntc"]
+  "permissions": ["out1", "adc1", "ntc1"]
 }
 ```
 
@@ -113,12 +113,17 @@ Content-Type: application/json
   "data": {
     "id": "umni-b",
     "name": "Котельная B",
-    "permissions": ["out", "adc", "ntc"],
+    "permissions": ["out1", "adc1", "ntc1"],
     ...
   }
 }
 ```
 Права заменяются полностью (не дозаписываются). Передайте пустой массив `[]`, чтобы отобрать все права.
+
+Допустимые имена прав — имена capability из `um_capabilities.c`: `inp1…6`, `out1…8`,
+`ntc1…2`, `adc1…2` (алиасы `ai1…2`), `oc1…2`, `inputs`, `outputs`, `ntc`, `ai`,
+`onewire`, `rf433`, `opentherm`, `buzzer`. Строки `in`, `out`, `adc`, `oc` отклоняются
+как `Invalid arguments`.
 
 ## 6. DELETE /api/trust/peer?id=<id> — удаление trusted device
 
@@ -157,7 +162,7 @@ Content-Type: application/json
 
 ## 8. POST /api/trust/peer/switch — переключить выход у peer
 
-**Доступ:** только локальный админ устройства-инициатора. Инициатор должен иметь право `out` (для `mode:outputs`) или `oc` (для `mode:opencollectors`) на целевом устройстве.
+**Доступ:** только локальный админ устройства-инициатора. Инициатор должен иметь право `outN` (для `mode:outputs`, `index:N`) или `ocN` (для `mode:opencollectors`, `index:N`) на целевом устройстве.
 
 **Запрос:**
 ```http
@@ -170,6 +175,41 @@ Content-Type: application/json
 `index` — 1-based. Внутри вызывается `umni-b: POST /api/switch {"mode":"outputs","index":1,"level":true}`.
 
 **Ответ:** пробрасывает ответ целевого устройства (`/api/switch`).
+
+## 9. POST /api/trust/peer/opentherm — уставки котла у peer
+
+**Доступ:** только локальный админ инициатора. На целевом устройстве должно быть выдано право `opentherm`.
+
+```http
+POST /api/trust/peer/opentherm
+Authorization: Bearer <токен инициатора>
+Content-Type: application/json
+
+{"id":"umni-b","ch_en":true,"ch_sp":60,"dhw_en":false,"dhw_sp":45,"mod":80}
+```
+
+Поле `id` удаляется, остальные поля оборачиваются и передаются на целевое устройство как:
+
+```http
+POST /api/settings
+{"setting":"opentherm","values":{"ch_en":true,"ch_sp":60,"dhw_en":false,"dhw_sp":45,"mod":80}}
+```
+
+Можно сразу передать `{"id":"umni-b","values":{...}}`. Отдельного `/api/opentherm` нет: конфигурация уже обрабатывается существующим хэндлером `/api/settings`. Целевое устройство разрешает peer-доступ только к секции `opentherm` и только при наличии права `opentherm`.
+
+## 10. POST /api/trust/peer/rf/scan — RF433 у peer
+
+**Доступ:** только локальный админ инициатора. На целевом устройстве должно быть выдано право `rf433`.
+
+```http
+POST /api/trust/peer/rf/scan
+Authorization: Bearer <токен инициатора>
+Content-Type: application/json
+
+{"id":"umni-b","mode":true}
+```
+
+Внутри вызывается `umni-b: POST /api/rf/scan {"mode":true}`.
 
 ---
 
@@ -185,9 +225,11 @@ Content-Type: application/json
 | DELETE `/api/trust/peer?id=` | ✅ | ❌ 403 | одностороннее удаление |
 | POST `/api/trust/peer/state` | ✅ | ❌ 403 | вызов peer: `/api/state` |
 | POST `/api/trust/peer/switch` | ✅ | ❌ 403 | вызов peer: `/api/switch` |
+| POST `/api/trust/peer/opentherm` | ✅ | ❌ 403 | вызов peer: `/api/settings` (`opentherm`), право `opentherm` |
+| POST `/api/trust/peer/rf/scan` | ✅ | ❌ 403 | вызов peer: `/api/rf/scan`, право `rf433` |
 
 ## Связь с другими компонентами
 
-- `um_webserver` — регистрирует хэндлеры `/api/trust/*` и вызывает `um_trust_enforce` для проверки прав peer-а на wszystkich не-trust эндпоинтах (`/api/state`, `/api/switch`, `/api/beep`, `/api/rf/scan`, `/api/conf`, `/api/systeminfo`).
-- `um_capabilities` — перечисляет возможности устройства;権限 строка в trust соответствует capability, которой может владеть устройство.
+- `um_webserver` — регистрирует хэндлеры `/api/trust/*` и вызывает `um_trust_enforce` для проверки прав peer на все не-trust эндпоинты (`/api/state`, `/api/switch`, `/api/settings` только секция `opentherm`, `/api/beep`, `/api/rf/scan`, `/api/conf`, `/api/systeminfo`).
+- `um_capabilities` — перечисляет возможности устройства; строка права в trust соответствует capability, которой может владеть устройство.
 - `HMAC_ADMIN.md` — альтернатива Bearer-токену для админ-доступа.

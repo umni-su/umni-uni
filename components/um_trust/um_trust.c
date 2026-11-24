@@ -536,26 +536,16 @@ esp_err_t um_trust_verify_stream(httpd_req_t *req, um_auth_ctx_t *ctx,
 /* =====================================================================
    Enforcement
    ===================================================================== */
+/* Право — это имя capability из um_capabilities.c (inp1, out3, adc1 …).
+ * Для /api/conf?section=… секция уже совпадает с именем capability,
+ * кроме legacy-значения adc, которое соответствует capability ai. */
 static const char *section_to_perm(const char *section)
 {
     if (!section)
         return NULL;
-    if (!strcmp(section, "onewire"))
-        return "onewire";
-    if (!strcmp(section, "inputs"))
-        return "in";
-    if (!strcmp(section, "outputs"))
-        return "out";
-    if (!strcmp(section, "opencollectors"))
-        return "oc";
-    if (!strcmp(section, "rf433"))
-        return "rf433";
-    if (!strcmp(section, "adc") ||
-        !strcmp(section, "ai"))
-        return "adc";
-    if (!strcmp(section, "ntc"))
-        return "ntc";
-    return NULL;
+    if (!strcmp(section, "adc"))
+        return "ai";
+    return um_capabilities_has_by_name(section) ? section : NULL;
 }
 
 bool um_trust_enforce(const um_auth_ctx_t *ctx, httpd_req_t *req, cJSON *input)
@@ -578,36 +568,69 @@ bool um_trust_enforce(const um_auth_ctx_t *ctx, httpd_req_t *req, cJSON *input)
         return false;
     if (!strncmp(uri, "/api/automations", 16))
         return false;
+    /* POST /api/settings: peer'ам доступна только секция opentherm
+     * (Management котла). Остальные секции остаются админскими. */
     if (!strncmp(uri, "/api/settings", 13))
+    {
+        cJSON *setting = input ? cJSON_GetObjectItem(input, "setting") : NULL;
+        if (cJSON_IsString(setting) && !strcmp(setting->valuestring, "opentherm"))
+            return um_trust_peer_has(ctx->peer_id, "opentherm");
+        ESP_LOGW(TAG, "Peer %s denied /api/settings section='%s'",
+                 ctx->peer_id,
+                 cJSON_IsString(setting) ? setting->valuestring : "<none>");
         return false;
+    }
     if (!strncmp(uri, "/api/login", 10))
         return false;
 
-    /* POST /api/state */
+    /* POST /api/state: capability и есть право (inp1, out3, adc1 …) */
     if (!strncmp(uri, "/api/state", 10))
     {
         cJSON *cap = input ? cJSON_GetObjectItem(input, "capability") : NULL;
         if (!cJSON_IsString(cap))
             return false;
-        char perm[UM_TRUST_PERM_LEN_MAX];
-        strlcpy(perm, cap->valuestring, sizeof(perm));
-        size_t l = strlen(perm);
-        if (l && perm[l - 1] >= '0' && perm[l - 1] <= '9')
-            perm[l - 1] = 0;
-        return um_trust_peer_has(ctx->peer_id, perm);
+        const char *perm = cap->valuestring;
+        if (!um_capabilities_has_by_name(perm))
+        {
+            ESP_LOGW(TAG, "Peer %s: unknown capability '%s' for /api/state",
+                     ctx->peer_id, perm);
+            return false;
+        }
+        if (!um_trust_peer_has(ctx->peer_id, perm))
+        {
+            ESP_LOGW(TAG, "Peer %s denied /api/state capability='%s' "
+                          "(need permission '%s')", ctx->peer_id, perm, perm);
+            return false;
+        }
+        return true;
     }
 
-    /* POST /api/switch */
+    /* POST /api/switch: право = конкретный канал outN / ocN */
     if (!strncmp(uri, "/api/switch", 11))
     {
         cJSON *mode = input ? cJSON_GetObjectItem(input, "mode") : NULL;
-        if (!cJSON_IsString(mode))
+        cJSON *index = input ? cJSON_GetObjectItem(input, "index") : NULL;
+        if (!cJSON_IsString(mode) || !cJSON_IsNumber(index))
             return false;
+        char perm[16];
         if (!strcmp(mode->valuestring, "outputs"))
-            return um_trust_peer_has(ctx->peer_id, "out");
-        if (!strcmp(mode->valuestring, "opencollectors"))
-            return um_trust_peer_has(ctx->peer_id, "oc");
-        return false;
+            snprintf(perm, sizeof(perm), "out%d", index->valueint);
+        else if (!strcmp(mode->valuestring, "opencollectors"))
+            snprintf(perm, sizeof(perm), "oc%d", index->valueint);
+        else
+            return false;
+        if (!um_capabilities_has_by_name(perm))
+        {
+            ESP_LOGW(TAG, "Peer %s: unknown switch target '%s'", ctx->peer_id, perm);
+            return false;
+        }
+        if (!um_trust_peer_has(ctx->peer_id, perm))
+        {
+            ESP_LOGW(TAG, "Peer %s denied /api/switch %s (need permission '%s')",
+                     ctx->peer_id, perm, perm);
+            return false;
+        }
+        return true;
     }
 
     if (!strncmp(uri, "/api/beep", 9))
@@ -852,25 +875,12 @@ esp_err_t um_trust_remove(const char *peer_id)
     return e;
 }
 
-/* Валидация строки права против списка capabilities устройства.
- * Права um_trust используют короткие имена (out, oc, in …),
- * um_capabilities — полные (outputs, opencollectors, inputs …).
- * Возвращает true, если capability существует на этом устройстве. */
+/* Валидация права: это должно быть имя capability из um_capabilities.c.
+ * Короткие псевдонимы (in/out/adc/oc) больше не принимаются —
+ * используйте inpN/outN/adcN/ocN, onewire, rf433, opentherm и т.д. */
 static bool perm_is_valid_cap(const char *perm)
 {
-    if (!perm)
-        return false;
-    const char *cap = perm;
-    if (!strcmp(perm, "out"))       cap = "outputs";
-    else if (!strcmp(perm, "oc"))   cap = "opencollectors";
-    else if (!strcmp(perm, "in"))   cap = "inputs";
-    else if (!strcmp(perm, "adc"))  cap = "adc";
-    else if (!strcmp(perm, "ntc"))  cap = "ntc";
-    else if (!strcmp(perm, "rf433")) cap = "rf433";
-    else if (!strcmp(perm, "buzzer")) cap = "buzzer";
-    else if (!strcmp(perm, "onewire")) cap = "onewire";
-    else if (!strcmp(perm, "opentherm")) cap = "opentherm";
-    return um_capabilities_has_by_name(cap);
+    return perm && um_capabilities_has_by_name(perm);
 }
 
 esp_err_t um_trust_set_perms(const char *peer_id, const char *const *perms, int n)
@@ -904,6 +914,8 @@ esp_err_t um_trust_set_perms(const char *peer_id, const char *const *perms, int 
             continue;
         if (!perm_is_valid_cap(perms[i]))
         {
+            ESP_LOGW(TAG, "Permission '%s' rejected: not an enabled capability",
+                     perms[i]);
             xSemaphoreGive(s_lock);
             return ESP_ERR_INVALID_ARG;
         }
@@ -1159,9 +1171,23 @@ esp_err_t um_trust_pair_confirm(httpd_req_t *req,
    HTTP-клиент к peer'у (резолв id->IP, подпись, запрос)
    ===================================================================== */
 static esp_err_t peer_resolve_addr(const um_trust_peer_t *peer,
-                                   char *ip, size_t ip_len, uint16_t *port)
+                                   char *ip, size_t ip_len, uint16_t *port,
+                                   bool force)
 {
     *port = peer->last_port ? peer->last_port : 80;
+
+    /* Быстрый путь: свежий кэш. mDNS-опрос занимает до 2 с, поэтому
+     * на каждый state/switch его делать нельзя. Фоновый таймер um_trust
+     * обновляет last_ip/last_seen_ms раз в 5 минут. */
+    if (!force && peer->last_ip[0])
+    {
+        int64_t age = now_ms() - peer->last_seen_ms;
+        if (age >= 0 && age < UM_TRUST_IP_TTL_MS)
+        {
+            strlcpy(ip, peer->last_ip, ip_len);
+            return ESP_OK;
+        }
+    }
 
     if (um_sockets_resolve(peer->id, ip, ip_len, port) == ESP_OK)
     {
@@ -1178,6 +1204,66 @@ static esp_err_t peer_resolve_addr(const um_trust_peer_t *peer,
     return ESP_ERR_NOT_FOUND;
 }
 
+/* esp_http_client_perform() в ESP-IDF 6.0 дочитывает тело ответа сам и
+ * очищает внутренний кэш, поэтому esp_http_client_read() после perform()
+ * возвращает 0. Тело нужно собирать в HTTP_EVENT_ON_DATA. */
+typedef struct
+{
+    char *buf;
+    size_t len;
+    size_t cap;
+    bool truncated;
+} peer_resp_ctx_t;
+
+static esp_err_t peer_http_event_handler(esp_http_client_event_t *evt)
+{
+    if (evt->event_id != HTTP_EVENT_ON_DATA || !evt->data || evt->data_len <= 0)
+        return ESP_OK;
+
+    peer_resp_ctx_t *ctx = (peer_resp_ctx_t *)evt->user_data;
+    if (!ctx || !ctx->buf)
+        return ESP_OK;
+
+    /* Буфер растёт по мере данных: для маленьких ответов не держим 32 КБ. */
+    const size_t max_cap = 32768;
+    size_t n = (size_t)evt->data_len;
+    size_t need = ctx->len + n;
+
+    if (need + 1 > ctx->cap)
+    {
+        size_t new_cap = ctx->cap ? ctx->cap : 256;
+        while (new_cap < need + 1 && new_cap < max_cap)
+            new_cap *= 2;
+        if (new_cap > max_cap)
+            new_cap = max_cap;
+
+        if (need + 1 > new_cap)
+        {
+            n = new_cap > ctx->len ? new_cap - ctx->len : 0;
+            ctx->truncated = true;
+        }
+        if (n > 0)
+        {
+            char *tmp = realloc(ctx->buf, new_cap + 1);
+            if (!tmp)
+            {
+                ctx->truncated = true;
+                return ESP_OK;
+            }
+            ctx->buf = tmp;
+            ctx->cap = new_cap;
+        }
+    }
+
+    if (n > 0)
+    {
+        memcpy(ctx->buf + ctx->len, evt->data, n);
+        ctx->len += n;
+        ctx->buf[ctx->len] = 0;
+    }
+    return ESP_OK;
+}
+
 esp_err_t um_trust_call_peer(const char *peer_id,
                              const char *method,
                              const char *path,
@@ -1190,84 +1276,122 @@ esp_err_t um_trust_call_peer(const char *peer_id,
     const um_trust_peer_t *peer = um_trust_get(peer_id);
     if (!peer)
         return ESP_ERR_NOT_FOUND;
-
-    char ip[UM_TRUST_IP_LEN] = {0};
-    uint16_t port = 80;
-    if (peer_resolve_addr(peer, ip, sizeof(ip), &port) != ESP_OK)
-    {
-        ESP_LOGW(TAG, "Cannot resolve peer %s", peer_id);
-        return ESP_ERR_NOT_FOUND;
-    }
+    if (resp_out)
+        *resp_out = NULL;
 
     const uint8_t *b = (const uint8_t *)(body ? body : "");
     size_t blen = body ? strlen(body) : 0;
+    esp_err_t last_err = ESP_FAIL;
 
-    char sig[UM_TRUST_SIG_HEX_LEN];
-    char ts[24];
-    char nonce[UM_TRUST_NONCE_LEN * 2 + 1];
-    if (um_trust_sign(peer, method, path, b, blen,
-                      sig, sizeof(sig), ts, sizeof(ts), nonce, sizeof(nonce)) != ESP_OK)
-        return ESP_FAIL;
-
-    char url[192];
-    snprintf(url, sizeof(url), "http://%s:%u%s", ip, (unsigned)port, path);
-
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = strcmp(method, "POST") == 0 ? HTTP_METHOD_POST : HTTP_METHOD_GET,
-        .timeout_ms = 5000,
-    };
-
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (!client)
-        return ESP_ERR_NO_MEM;
-
-    esp_http_client_set_header(client, "X-UMNI-Device", s_self_id);
-    esp_http_client_set_header(client, "X-UMNI-Timestamp", ts);
-    esp_http_client_set_header(client, "X-UMNI-Nonce", nonce);
-    esp_http_client_set_header(client, "X-UMNI-Signature", sig);
-    esp_http_client_set_header(client, "Content-Type", "application/json");
-    if (blen > 0)
-        esp_http_client_set_post_field(client, body, blen);
-
-    esp_err_t err = esp_http_client_perform(client);
-    if (err != ESP_OK)
+    /* Попытка 0 — из кэша (быстро). Попытка 1 — принудительный mDNS
+     * и новый HTTP-запрос, если кэшенный адрес оказался устаревшим. */
+    for (int attempt = 0; attempt < 2; attempt++)
     {
-        ESP_LOGW(TAG, "Call %s%s failed: %s", ip, path, esp_err_to_name(err));
-        esp_http_client_cleanup(client);
-        return err;
-    }
+        char ip[UM_TRUST_IP_LEN] = {0};
+        uint16_t port = 80;
+        int64_t t0 = esp_timer_get_time();
 
-    int status = esp_http_client_get_status_code(client);
-    int total = esp_http_client_get_content_length(client);
-    if (total < 0)
-        total = 0;
-    if (total > 8192)
-        total = 8192;
-
-    if (resp_out)
-    {
-        char *buf = calloc(1, total + 1);
-        if (!buf)
+        if (peer_resolve_addr(peer, ip, sizeof(ip), &port, attempt > 0) != ESP_OK)
         {
-            esp_http_client_cleanup(client);
-            return ESP_ERR_NO_MEM;
+            ESP_LOGW(TAG, "Cannot resolve peer %s", peer_id);
+            last_err = ESP_ERR_NOT_FOUND;
+            continue;
         }
-        int rd = esp_http_client_read(client, buf, total);
-        if (rd < 0)
-            rd = 0;
-        buf[rd] = 0;
-        *resp_out = buf;
+        int64_t t1 = esp_timer_get_time();
+
+        char sig[UM_TRUST_SIG_HEX_LEN];
+        char ts[24];
+        char nonce[UM_TRUST_NONCE_LEN * 2 + 1];
+        if (um_trust_sign(peer, method, path, b, blen,
+                          sig, sizeof(sig), ts, sizeof(ts), nonce, sizeof(nonce)) != ESP_OK)
+        {
+            last_err = ESP_FAIL;
+            continue;
+        }
+
+        char url[192];
+        snprintf(url, sizeof(url), "http://%s:%u%s", ip, (unsigned)port, path);
+
+        /* Буфер создаём до perform(): в ESP-IDF 6.0 тело приходит
+         * только через HTTP_EVENT_ON_DATA. Стартуем с 256 байт и ростим. */
+        peer_resp_ctx_t resp_ctx = {0};
+        if (resp_out)
+        {
+            resp_ctx.buf = calloc(1, 257);
+            if (!resp_ctx.buf)
+            {
+                last_err = ESP_ERR_NO_MEM;
+                continue;
+            }
+            resp_ctx.cap = 256;
+        }
+
+        esp_http_client_config_t cfg = {
+            .url = url,
+            .method = strcmp(method, "POST") == 0 ? HTTP_METHOD_POST : HTTP_METHOD_GET,
+            .timeout_ms = 5000,
+            .event_handler = peer_http_event_handler,
+            .user_data = resp_out ? &resp_ctx : NULL,
+        };
+
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (!client)
+        {
+            free(resp_ctx.buf);
+            last_err = ESP_ERR_NO_MEM;
+            continue;
+        }
+
+        esp_http_client_set_header(client, "X-UMNI-Device", s_self_id);
+        esp_http_client_set_header(client, "X-UMNI-Timestamp", ts);
+        esp_http_client_set_header(client, "X-UMNI-Nonce", nonce);
+        esp_http_client_set_header(client, "X-UMNI-Signature", sig);
+        esp_http_client_set_header(client, "Content-Type", "application/json");
+        if (blen > 0)
+            esp_http_client_set_post_field(client, body, blen);
+
+        esp_err_t err = esp_http_client_perform(client);
+        if (err != ESP_OK)
+        {
+            ESP_LOGW(TAG, "Call %s%s failed: %s", ip, path, esp_err_to_name(err));
+            esp_http_client_cleanup(client);
+            free(resp_ctx.buf);
+            last_err = err;
+            continue;
+        }
+
+        int status = esp_http_client_get_status_code(client);
+        int64_t t2 = esp_timer_get_time();
+
+        ESP_LOGI(TAG, "Peer %s %s resolve=%d ms, http=%d ms, body=%d bytes (HTTP %d)",
+                 peer_id, path,
+                 (int)((t1 - t0) / 1000), (int)((t2 - t1) / 1000),
+                 (int)resp_ctx.len, status);
+        if (resp_ctx.len == 0)
+            ESP_LOGW(TAG, "Peer %s %s returned empty body (HTTP %d)", peer_id, path, status);
+        if (resp_ctx.truncated)
+            ESP_LOGW(TAG, "Peer %s %s response truncated at %d bytes",
+                     peer_id, path, (int)resp_ctx.len);
+
+        esp_http_client_cleanup(client);
+
+        if (status < 200 || status >= 300)
+        {
+            ESP_LOGW(TAG, "Peer %s %s -> HTTP %d", peer_id, path, status);
+            free(resp_ctx.buf);
+            last_err = ESP_FAIL;
+            continue;
+        }
+
+        if (resp_out)
+            *resp_out = resp_ctx.buf; // вызывающий освобождает
+        else
+            free(resp_ctx.buf);
+        return ESP_OK;
     }
 
-    esp_http_client_cleanup(client);
-
-    if (status < 200 || status >= 300)
-    {
-        ESP_LOGW(TAG, "Peer %s %s -> HTTP %d", peer_id, path, status);
-        return ESP_FAIL;
-    }
-    return ESP_OK;
+    ESP_LOGW(TAG, "Peer %s %s failed after 2 attempts", peer_id, path);
+    return last_err;
 }
 
 /* =====================================================================
@@ -1462,9 +1586,14 @@ esp_err_t um_trust_ws_peer_state(httpd_req_t *req, cJSON *in, cJSON **out)
     }
 
     cJSON *parsed = resp ? cJSON_Parse(resp) : NULL;
-    free(resp);
     if (!parsed)
-        return ESP_FAIL;
+    {
+        ESP_LOGW(TAG, "Peer %s /api/state returned invalid JSON: %.256s",
+                 id->valuestring, resp ? resp : "<empty>");
+        free(resp);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    free(resp);
 
     *out = parsed;
     return ESP_OK;
@@ -1511,4 +1640,128 @@ esp_err_t um_trust_ws_peer_switch(httpd_req_t *req, cJSON *in, cJSON **out)
 
     *out = parsed;
     return ESP_OK;
+}
+
+/* Универсальный прокси: {"id":"...", ...поля запроса...} -> peer: POST path */
+static esp_err_t ws_peer_call_json(const char *path, cJSON *in, cJSON **out)
+{
+    if (!path || !cJSON_IsObject(in))
+        return ESP_ERR_INVALID_ARG;
+
+    cJSON *id = cJSON_GetObjectItem(in, "id");
+    if (!cJSON_IsString(id) || !id->valuestring || !id->valuestring[0])
+        return ESP_ERR_INVALID_ARG;
+
+    cJSON *body_obj = cJSON_Duplicate(in, true);
+    if (!body_obj)
+        return ESP_ERR_NO_MEM;
+    cJSON_DeleteItemFromObject(body_obj, "id");
+    char *body = cJSON_PrintUnformatted(body_obj);
+    cJSON_Delete(body_obj);
+    if (!body)
+        return ESP_ERR_NO_MEM;
+
+    char *resp = NULL;
+    esp_err_t e = um_trust_call_peer(id->valuestring, "POST", path, body, &resp);
+    free(body);
+    if (e != ESP_OK)
+    {
+        free(resp);
+        return e;
+    }
+
+    cJSON *parsed = resp ? cJSON_Parse(resp) : NULL;
+    free(resp);
+    if (!parsed)
+        parsed = cJSON_CreateObject();
+    if (!parsed)
+        return ESP_ERR_NO_MEM;
+
+    *out = parsed;
+    return ESP_OK;
+}
+
+esp_err_t um_trust_ws_peer_opentherm(httpd_req_t *req, cJSON *in, cJSON **out)
+{
+    (void)req;
+    if (!cJSON_IsObject(in))
+        return ESP_ERR_INVALID_ARG;
+
+    cJSON *id = cJSON_GetObjectItem(in, "id");
+    if (!cJSON_IsString(id) || !id->valuestring || !id->valuestring[0])
+        return ESP_ERR_INVALID_ARG;
+
+    /* Проксируем в существующий POST /api/settings, секция opentherm.
+     * Принимаем как плоские поля {"ch_en":true,...}, так и уже готовый
+     * объект {"values":{...}} — секция всё равно принудительно opentherm. */
+    cJSON *root = cJSON_CreateObject();
+    cJSON *values = cJSON_CreateObject();
+    if (!root || !values)
+    {
+        cJSON_Delete(values);
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON_AddStringToObject(root, "setting", "opentherm");
+
+    cJSON *provided = cJSON_GetObjectItem(in, "values");
+    if (cJSON_IsObject(provided))
+    {
+        cJSON *dup = cJSON_Duplicate(provided, true);
+        if (!dup)
+        {
+            cJSON_Delete(values);
+            cJSON_Delete(root);
+            return ESP_ERR_NO_MEM;
+        }
+        cJSON_Delete(values);
+        values = dup;
+    }
+    else
+    {
+        for (cJSON *it = in->child; it; it = it->next)
+        {
+            if (!it->string || !strcmp(it->string, "id"))
+                continue;
+            cJSON *dup = cJSON_Duplicate(it, true);
+            if (!dup)
+            {
+                cJSON_Delete(values);
+                cJSON_Delete(root);
+                return ESP_ERR_NO_MEM;
+            }
+            cJSON_AddItemToObject(values, it->string, dup);
+        }
+    }
+    cJSON_AddItemToObject(root, "values", values); // root владеет values
+
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body)
+        return ESP_ERR_NO_MEM;
+
+    char *resp = NULL;
+    esp_err_t e = um_trust_call_peer(id->valuestring, "POST", "/api/settings", body, &resp);
+    free(body);
+    if (e != ESP_OK)
+    {
+        free(resp);
+        return e;
+    }
+
+    cJSON *parsed = resp ? cJSON_Parse(resp) : NULL;
+    free(resp);
+    if (!parsed)
+        parsed = cJSON_CreateObject();
+    if (!parsed)
+        return ESP_ERR_NO_MEM;
+
+    *out = parsed;
+    return ESP_OK;
+}
+
+esp_err_t um_trust_ws_peer_rf_scan(httpd_req_t *req, cJSON *in, cJSON **out)
+{
+    (void)req;
+    return ws_peer_call_json("/api/rf/scan", in, out);
 }

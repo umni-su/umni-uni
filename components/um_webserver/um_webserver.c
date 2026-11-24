@@ -525,6 +525,8 @@ static esp_err_t base_post_handler_from(
             err_msg = "Resource not found";
         else if (ret == ESP_ERR_NOT_SUPPORTED)
             err_msg = "Feature disabled";
+        else if (ret == ESP_ERR_INVALID_RESPONSE)
+            err_msg = "Invalid peer response";
         else if (ret == ESP_ERR_NO_MEM)
             err_msg = "Out of memory";
 
@@ -805,6 +807,24 @@ static esp_err_t um_webserver_state_handler(httpd_req_t *req, cJSON *input, cJSO
                 um_ntc_get_last_temperature(UM_NTC_CHANNEL_2, &temp2);
                 cJSON_AddNumberToObject(data, "value", temp2);
             }
+#if UM_FEATURE_ENABLED(INPUTS)
+            else if (cap >= UM_CAP_INP1 && cap <= UM_CAP_INP6)
+            {
+                bool level = false;
+                um_dio_get_input((uint8_t)(cap - UM_CAP_INP1), &level);
+                data = cJSON_CreateObject();
+                cJSON_AddBoolToObject(data, "value", level);
+            }
+#endif
+#if UM_FEATURE_ENABLED(OUTPUTS)
+            else if (cap >= UM_CAP_OUT1 && cap <= UM_CAP_OUT8)
+            {
+                bool level = false;
+                um_dio_get_output((uint8_t)(cap - UM_CAP_OUT1), &level);
+                data = cJSON_CreateObject();
+                cJSON_AddBoolToObject(data, "value", level);
+            }
+#endif
 #if UM_FEATURE_ENABLED(AI1)
             else if (cap == UM_CAP_AI1)
             {
@@ -2519,6 +2539,8 @@ esp_err_t um_webserver_start(void)
     um_webserver_register_put("/api/trust/peer", um_trust_ws_peer_update);
     um_webserver_register_post("/api/trust/peer/state", um_trust_ws_peer_state);
     um_webserver_register_post("/api/trust/peer/switch", um_trust_ws_peer_switch);
+    um_webserver_register_post("/api/trust/peer/opentherm", um_trust_ws_peer_opentherm);
+    um_webserver_register_post("/api/trust/peer/rf/scan", um_trust_ws_peer_rf_scan);
 #endif
 
     um_sse_server_init(server, "/sse/events");
