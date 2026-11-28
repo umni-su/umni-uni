@@ -13,6 +13,10 @@
 #include "um_network.h"
 #include "um_automations.h"
 
+#if UM_FEATURE_ENABLED(CRON)
+#include "um_cron.h"
+#endif
+
 #if UM_FEATURE_ENABLED(WEBHOOKS)
 #include "um_webhooks.h"
 #endif
@@ -645,5 +649,15 @@ void app_main(void)
 
     //     vTaskDelay(pdMS_TO_TICKS(1000));
     // }
+#endif
+
+#if UM_FEATURE_ENABLED(CRON)
+    // Планировщик стартует после готовности всех исполнительных устройств;
+    // свою задачу он сам переведёт в рабочий режим после NTP-синхронизации.
+    esp_err_t ret_cron = um_cron_init();
+    if (ret_cron != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Failed to initialize cron: %s", esp_err_to_name(ret_cron));
+    }
 #endif
 }

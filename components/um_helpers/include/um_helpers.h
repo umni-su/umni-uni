@@ -1,5 +1,7 @@
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "esp_err.h"
 #include "cJSON.h"
 
 // Структура для информации о сетевом интерфейсе
@@ -42,6 +44,9 @@ esp_err_t um_helpers_get_systeminfo(cJSON **data);
 
 void um_helpers_time_init(void);
 uint64_t um_helpers_get_real_timestamp_ms(void);
+bool um_helpers_is_time_synced(void);
+bool um_helpers_is_ntp_synced(void);
+esp_err_t um_helpers_apply_timezone(void);
 
 typedef struct
 {

@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdlib.h>
 #include "esp_mac.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -19,7 +20,40 @@ static const char *TAG = "helpers";
 static const char *MDNS_TAG = "mdns";
 
 bool s_time_synced = false;
+static volatile bool s_ntp_synced = false; // подтверждено колбэком SNTP
 bool s_mdns_init = false;
+
+/** Вызывается lwIP/SNTP при каждой успешной синхронизации времени. */
+static void ntp_sync_callback(struct timeval *tv)
+{
+    (void)tv;
+    if (!s_ntp_synced)
+    {
+        s_ntp_synced = true;
+        ESP_LOGI(TAG, "NTP time synchronized");
+    }
+}
+
+/** Применить часовой пояс из NVS к localtime_r(). */
+esp_err_t um_helpers_apply_timezone(void)
+{
+    char *timezone = NULL;
+    esp_err_t err = um_nvs_get_timezone(&timezone);
+    if (err != ESP_OK || !timezone || !timezone[0])
+    {
+        if (timezone)
+            free(timezone);
+        setenv("TZ", "UTC0", 1);
+        tzset();
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    setenv("TZ", timezone, 1);
+    tzset();
+    ESP_LOGI(TAG, "Timezone applied: %s", timezone);
+    free(timezone);
+    return ESP_OK;
+}
 
 // Инициализация SNTP
 void um_helpers_time_init(void)
@@ -27,6 +61,7 @@ void um_helpers_time_init(void)
     if (s_time_synced)
         return;
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    um_helpers_apply_timezone();
     char *ntp_server = NULL;
     um_nvs_get_ntp(&ntp_server);
     if (ntp_server != NULL)
@@ -43,6 +78,7 @@ void um_helpers_time_init(void)
     esp_sntp_setservername(2, "1.ru.pool.ntp.org");
     esp_sntp_setservername(2, "2.ru.pool.ntp.org");
 
+    esp_sntp_set_time_sync_notification_cb(ntp_sync_callback);
     esp_sntp_init();
 
     // Ждем синхронизации
@@ -62,6 +98,7 @@ void um_helpers_time_init(void)
     if (retry < max_retry)
     {
         s_time_synced = true;
+        s_ntp_synced = true;
         char time_str[64];
         strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &timeinfo);
         ESP_LOGI(TAG, "Time synchronized: %s", time_str);
@@ -69,7 +106,9 @@ void um_helpers_time_init(void)
     else
     {
         ESP_LOGW(TAG, "Failed to sync time, using uptime (relative timestamps)");
-        s_time_synced = true; // TODO false and normal resync task
+        // Время всё ещё пригодно для timestamp-ов trust, но NTP не подтверждён:
+        // планировщик cron продолжит ожидать колбэк синхронизации.
+        s_time_synced = true;
     }
 }
 
@@ -93,6 +132,12 @@ uint64_t um_helpers_get_real_timestamp_ms(void)
 bool um_helpers_is_time_synced(void)
 {
     return s_time_synced;
+}
+
+// Подтверждённая синхронизация по NTP (используется cron).
+bool um_helpers_is_ntp_synced(void)
+{
+    return s_ntp_synced;
 }
 
 /**

@@ -157,8 +157,8 @@ Select-String -Path build/CMakeCache.txt -Pattern '^UMNI_DEVICE:'
 
 | Профиль | Файл | Состояние | Назначение |
 | --- | --- | --- | --- |
-| `umni-c1` | `configs/sdkconfig.defaults.umni-c1` | ✅ собирается | Полная конфигурация: Ethernet + Wi-Fi, 2 OC, buzzer, alarm, PCF8574 (6 входов / 8 выходов), OpenTherm, 1-Wire, 2×NTC, 2×AI, RF433, webserver, webhooks, trust |
-| `umni-c1-mini` | `configs/sdkconfig.defaults.umni-c1-mini` | ✅ собирается, образ ~1,15 МБ | Урезанная C1: без OC, alarm и AI; 2 входа, 4 выхода; свой I2C/SPI/buzzer |
+| `umni-c1` | `configs/sdkconfig.defaults.umni-c1` | ✅ собирается, образ ~1,19 МБ | Полная конфигурация: Ethernet + Wi-Fi, 2 OC, buzzer, alarm, PCF8574 (6 входов / 8 выходов), OpenTherm, 1-Wire, 2×NTC, 2×AI, RF433, webserver, webhooks, trust, cron |
+| `umni-c1-mini` | `configs/sdkconfig.defaults.umni-c1-mini` | ✅ собирается, образ ~1,17 МБ | Урезанная C1: без OC, alarm и AI; 2 входа, 4 выхода; свой I2C/SPI/buzzer; cron |
 | `umni-ot` | `configs/sdkconfig.defaults.umni-ot` | ⚠️ пока не собирается | Файл пустой (0 байт) — все функции выключены; профиль-заготовка |
 | `umni-skud` | — | ❌ нет профиля | Указан только в UI/CMake, файла defaults нет — сборка падает |
 
@@ -193,6 +193,7 @@ Select-String -Path build/CMakeCache.txt -Pattern '^UMNI_DEVICE:'
 | `UM_FEATURE_AI` / `AI1` / `AI2` | y / y / y | n / n / n | — |
 | `UM_FEATURE_SDCARD` | n | n | — |
 | `UM_FEATURE_AUTOMATIONS` | y | y | y* |
+| `UM_FEATURE_CRON` | y | y | — |
 
 \* `UM_FEATURE_AUTOMATIONS=y` задаётся в общем `sdkconfig.defaults.esp32`, поэтому
 включается для всех профилей, включая `umni-ot`.
@@ -560,6 +561,7 @@ build/                         артефакты сборки (в git не хр
 | `um_adc_common`, `um_adc`, `um_ntc` | аналоговые входы и NTC |
 | `um_onewire`, `um_opentherm`, `um_rf433` | 1-Wire (DS18x20), OpenTherm, RF433 |
 | `um_sd`, `um_automations` | microSD (SPI), автоматизации |
+| `um_cron`, `um_helpers` | планировщик по расписанию (только после NTP), SNTP, mDNS, время |
 
 Подробности по API — в `README.md` соответствующего компонента.
 

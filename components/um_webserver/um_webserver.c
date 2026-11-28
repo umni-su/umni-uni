@@ -19,6 +19,10 @@
 #include "um_sse_server.h"
 #include "um_automations.h"
 
+#if UM_FEATURE_ENABLED(CRON)
+#include "um_cron.h"
+#endif
+
 #if UM_FEATURE_ENABLED(WIFI)
 #include "um_wifi.h"
 #endif
@@ -1234,6 +1238,65 @@ static esp_err_t um_webserver_delete_automations(httpd_req_t *req, cJSON **outpu
 }
 
 /**
+ * @brief GET /api/cron - Получить все правила расписания
+ */
+static esp_err_t um_webserver_get_cron(httpd_req_t *req, cJSON **output)
+{
+    (void)req;
+#if UM_FEATURE_ENABLED(CRON)
+    char *cron_json = um_cron_get_config_json();
+    if (!cron_json)
+    {
+        *output = cJSON_CreateArray();
+        return ESP_OK;
+    }
+
+    cJSON *rules = cJSON_Parse(cron_json);
+    free(cron_json);
+
+    if (!cJSON_IsArray(rules))
+    {
+        cJSON_Delete(rules);
+        *output = cJSON_CreateArray();
+        return ESP_OK;
+    }
+
+    *output = rules;
+    return ESP_OK;
+#else
+    (void)output;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+/**
+ * @brief PUT /api/cron - Заменить весь массив правил расписания
+ */
+static esp_err_t um_webserver_put_cron(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+    (void)req;
+#if UM_FEATURE_ENABLED(CRON)
+    if (!cJSON_IsArray(input))
+        return ESP_ERR_INVALID_ARG;
+
+    esp_err_t err = um_cron_set_config(input);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(REST_TAG, "Failed to save cron config: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    *output = cJSON_CreateObject();
+    cJSON_AddStringToObject(*output, "message", "Cron config saved");
+    return ESP_OK;
+#else
+    (void)input;
+    (void)output;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+/**
  * @brief Обработчик для входа (POST)
  */
 static esp_err_t um_webserver_login_handler(httpd_req_t *req, cJSON *input, cJSON **output)
@@ -1708,6 +1771,10 @@ static esp_err_t um_webserver_configuration_handler(httpd_req_t *req, cJSON *inp
     {
         um_nvs_write_str(UM_NVS_KEY_TIMEZONE, timezone->valuestring);
         ESP_LOGI(REST_TAG, "Timezone saved: %s", timezone->valuestring);
+
+        esp_err_t tz_err = um_helpers_apply_timezone();
+        if (tz_err != ESP_OK)
+            ESP_LOGW(REST_TAG, "Failed to apply timezone: %s", esp_err_to_name(tz_err));
     }
 
     cJSON *socket_port = cJSON_GetObjectItem(input, "socket_port");
@@ -2578,6 +2645,9 @@ esp_err_t um_webserver_start(void)
     um_webserver_register_post("/api/automations", um_webserver_post_automations);
     um_webserver_register_put("/api/automations/*", um_webserver_put_automations);
     um_webserver_register_delete("/api/automations/*", um_webserver_delete_automations);
+
+    um_webserver_register_get("/api/cron", um_webserver_get_cron);
+    um_webserver_register_put("/api/cron", um_webserver_put_cron);
 
 #if UM_FEATURE_ENABLED(TRUST)
     um_webserver_register_get("/api/trust/pairs", um_trust_ws_pairs_list);

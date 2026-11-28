@@ -13,6 +13,12 @@ menu "UMNI Configuration"
         help
             Enable Automations
 
+    config UM_FEATURE_CRON
+        bool "Enable Cron scheduler"
+        default n
+        help
+            Enable lightweight cron scheduler (requires NTP time sync)
+
     # ============================================
     # Network Interfaces
     # ============================================

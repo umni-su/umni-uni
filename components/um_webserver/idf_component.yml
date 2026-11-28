@@ -6,6 +6,9 @@ dependencies:
   um_automations:
     path: ../um_automations
     version: "*"
+  um_cron:
+    path: ../um_cron
+    version: "*"
   um_sse_server:
     path: ../um_sse_server
     version: "*"
