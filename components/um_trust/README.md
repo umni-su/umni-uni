@@ -48,6 +48,11 @@ CONFIG_UM_FEATURE_TRUST=y
 
 Admin-HMAC использует вебсервер-токен из NVS (ключ `httptoken`) как HMAC-ключ. Подробности — в `components/um_trust/HMAC_ADMIN.md`.
 
+Для UDP-событий (`um_peer_events`, порт 5140) используется тот же PSK пары, но
+свой canonical string (`method="UDP"`, `path="/event"`): `um_trust_sign()` на
+отправителе и `um_trust_verify_datagram()` на приёмнике. HTTP-токен в этой
+схеме не участвует.
+
 ## Архитектура
 
 ```
@@ -137,12 +142,14 @@ POST /api/trust/pair/consume
 Authorization: Bearer <webserver-токен B>
 Content-Type: application/json
 
-{"pair":"umni-a:JBSWY3DPEHPK3PXP..."}
+{"pair":"umni-a:JBSWY3DPEHPK3PXP...","ip":"192.168.88.179","port":80}
 
 -> {"success":true,"data":{"peer":"umni-a","confirmed":true}}
 ```
 
-B сохраняет A как peer с общим секретом, затем сам вызывает `A: POST /api/trust/confirm` с подписью этим секретом. Если подтверждение прошло, обе стороны добавляют друг друга. Поле `confirmed` отражает, подтвердила ли сторона A handshake.
+Поля `ip` и `port` необязательны, но рекомендуются: они задают адрес A для handshake, когда mDNS ещё не знает только что добавленного пира и кэш `last_ip` пуст. Без них B пытается резолвить A по mDNS/кэшу.
+
+B сохраняет A как peer с общим секретом, затем сам вызывает `A: POST /api/trust/confirm` с подписью этим секретом. Если подтверждение прошло, обе стороны добавляют друг друга. Поле `confirmed` отражает, подтвердила ли сторона A handshake; при ошибке добавляется `confirm_error`.
 
 **Шаг 3 — результат:** у A есть запись о B, у B — запись о A. Список прав у обоих пуст `[]`. Пока права не выданы, peer не может вызвать ни одного управляющего эндпоинта (кроме `/api/systeminfo`, который открыт для всех peers).
 
@@ -280,7 +287,7 @@ Authorization: Bearer <токен устройства-владельца>
 | ------ | -------------------------- | -------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------- |
 | GET    | `/api/trust/pairs`         | **local**            | —                                    | Список всех доверенных устройств с их правами, именами, IP, датами                           |
 | POST   | `/api/trust/pair/generate` | **local**            | —                                    | Сгенерировать одноразовый код сопряжения (`pair`, `expires_in=300`)                          |
-| POST   | `/api/trust/pair/consume`  | **local**            | `{"pair":"A:<base32>"}`              | Принять код, сохранить peer, инициировать взаимный confirm                                   |
+| POST   | `/api/trust/pair/consume`  | **local**            | `{"pair":"A:<base32>","ip":"...","port":80}` | Принять код, сохранить peer, инициировать взаимный confirm (`ip`/`port` необязательны)      |
 | POST   | `/api/trust/confirm`       | **peer** (handshake) | —                                    | Принять «висящий» секрет от устройства, зарегистрировав его как peer (только в ходе pairing) |
 | PUT    | `/api/trust/peer`          | **local**            | `{"id","name?","permissions":[...]}` | Обновить имя и/или права доверенного устройства                                              |
 | DELETE | `/api/trust/peer?id=<id>`  | **local**            | —                                    | Удалить доверенное устройство                                                                |

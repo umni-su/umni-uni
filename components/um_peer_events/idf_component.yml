@@ -1,0 +1,20 @@
+dependencies:
+  idf:
+    version: '>=5.5.2'
+  espressif/cjson:
+    version: "*"
+  um_trust:
+    path: ../um_trust
+    version: "*"
+  um_events:
+    path: ../um_events
+    version: "*"
+  um_capabilities:
+    path: ../um_capabilities
+    version: "*"
+  um_dio:
+    path: ../um_dio
+    version: "*"
+description: Peer sensor events over signed UDP
+license: MIT
+version: 1.0.0

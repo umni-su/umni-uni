@@ -28,11 +28,11 @@ static const char *TAG = "um_automations";
 #define PEER_LOCAL 0
 #define PEER_INVALID 0xFF
 
-#define PEER_POLL_INTERVAL_MS 10000
-#define PEER_STALE_AFTER_MS 30000
+#define PEER_STALE_AFTER_MS 90000
+#define PEER_WATCHDOG_TICK_MS 10000
 #define PEER_ACTION_QUEUE_SIZE 16
 #define PEER_ACTION_STACK 4096
-#define PEER_POLL_STACK 4096
+#define PEER_WATCHDOG_STACK 3072
 
 /* ---- состояние модуля ---- */
 static um_automation_rule_t s_rules[UM_AUTOMATIONS_MAX_RULES];
@@ -709,126 +709,60 @@ static void peer_action_task(void *arg)
     }
 }
 
-static bool peer_key_equal(uint8_t peer_idx, uint32_t cap, const char *subtype,
-                           uint8_t other_peer, uint32_t other_cap, const char *other_sub)
-{
-    if (peer_idx != other_peer || cap != other_cap)
-        return false;
-    if (!subtype && !other_sub)
-        return true;
-    if (!subtype || !other_sub)
-        return false;
-    return strcmp(subtype, other_sub) == 0;
-}
-
-static void poll_peer_sensors(void)
-{
-    for (uint8_t i = 0; i < s_rule_count; i++)
-    {
-        for (int t = 0; t < s_rules[i].condition.term_count; t++)
-        {
-            um_automation_term_t *term = &s_rules[i].condition.terms[t];
-            if (term->peer_idx == PEER_LOCAL)
-                continue;
-
-            // Опрашиваем каждую уникальную пару (peer, capability, subtype) один раз.
-            bool duplicate = false;
-            for (uint8_t ii = 0; ii <= i && !duplicate; ii++)
-            {
-                int limit = (ii == i) ? t : s_rules[ii].condition.term_count;
-                for (int tt = 0; tt < limit; tt++)
-                {
-                    um_automation_term_t *other = &s_rules[ii].condition.terms[tt];
-                    if (other->peer_idx == PEER_LOCAL)
-                        continue;
-                    if (peer_key_equal(term->peer_idx, term->cap, term->subtype,
-                                       other->peer_idx, other->cap, other->subtype))
-                    {
-                        duplicate = true;
-                        break;
-                    }
-                }
-            }
-            if (duplicate)
-                continue;
-
-            char peer_id[UM_AUTOMATIONS_PEER_ID_MAX] = {0};
-            char subtype[32] = {0};
-            uint32_t cap = term->cap;
-            if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
-                continue;
-            strncpy(peer_id, peer_id_by_idx(term->peer_idx), sizeof(peer_id) - 1);
-            strncpy(subtype, term->subtype, sizeof(subtype) - 1);
-            xSemaphoreGive(s_lock);
-            if (!peer_id[0])
-                continue;
-
-            const char *cap_name = safe_cap_name(cap);
-            float value = 0.0f;
-            bool is_bool = false;
-            int64_t age_ms = 0;
-            esp_err_t err = um_trust_peer_read_sensor(
-                peer_id, cap_name, subtype[0] ? subtype : NULL,
-                &value, &is_bool, &age_ms);
-
-            if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) == pdTRUE)
-            {
-                if (err == ESP_OK)
-                    update_terms_locked(term->peer_idx, cap, subtype[0] ? subtype : NULL, value);
-                else
-                {
-                    for (uint8_t ri = 0; ri < s_rule_count; ri++)
-                    {
-                        for (int rt = 0; rt < s_rules[ri].condition.term_count; rt++)
-                        {
-                            um_automation_term_t *x = &s_rules[ri].condition.terms[rt];
-                            if (peer_key_equal(term->peer_idx, cap, subtype[0] ? subtype : NULL,
-                                               x->peer_idx, x->cap, x->subtype))
-                            {
-                                s_term_valid[ri][rt] = false;
-                                s_term_state[ri][rt] = false;
-                            }
-                        }
-                    }
-                }
-                recompute_rules_locked();
-                xSemaphoreGive(s_lock);
-            }
-
-            if (err == ESP_OK)
-            {
-                um_event_peer_sensor_payload_t payload;
-                memset(&payload, 0, sizeof(payload));
-                strncpy(payload.peer_id, peer_id, sizeof(payload.peer_id) - 1);
-                payload.capability = (uint8_t)cap;
-                strncpy(payload.subtype, subtype, sizeof(payload.subtype) - 1);
-                payload.value = value;
-                payload.is_bool = is_bool;
-                payload.age_ms = age_ms;
-                // Не публикуем в UMNI_EVENT_SENSOR_CHANGED, чтобы не уйти в webhook-петлю.
-                um_event_publish(UMNI_EVENT_PEER_SENSOR_CHANGED, &payload, sizeof(payload), 0);
-            }
-            else
-            {
-                report_peer_unavailable(peer_id, cap, subtype[0] ? subtype : NULL, err);
-            }
-        }
-    }
-}
-
-static void peer_poll_task(void *arg)
+/* Peer-датчики теперь приходят по подписанному UDP (um_peer_events) через
+ * UMNI_EVENT_PEER_SENSOR_CHANGED. Здесь остаётся только локальный watchdog:
+ * если от peer долго нет событий, условия помечаются как невалидные (false). */
+static void peer_watchdog_task(void *arg)
 {
     (void)arg;
     if (!s_enabled)
         return;
 
-    while (!s_network_up)
-        vTaskDelay(pdMS_TO_TICKS(500));
-
     while (1)
     {
-        poll_peer_sensors();
-        vTaskDelay(pdMS_TO_TICKS(PEER_POLL_INTERVAL_MS));
+        vTaskDelay(pdMS_TO_TICKS(PEER_WATCHDOG_TICK_MS));
+        if (!s_enabled)
+            continue;
+
+        char stale_peer[UM_AUTOMATIONS_PEER_ID_MAX] = {0};
+        uint32_t stale_cap = 0;
+        char stale_subtype[32] = {0};
+        bool have_stale = false;
+        bool changed = false;
+
+        if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+            continue;
+
+        int64_t now = now_ms();
+        for (uint8_t i = 0; i < s_rule_count; i++)
+        {
+            for (int t = 0; t < s_rules[i].condition.term_count; t++)
+            {
+                um_automation_term_t *term = &s_rules[i].condition.terms[t];
+                if (term->peer_idx == PEER_LOCAL)
+                    continue;
+                if (!s_term_valid[i][t] || now - s_term_ts_ms[i][t] <= PEER_STALE_AFTER_MS)
+                    continue;
+
+                s_term_valid[i][t] = false;
+                s_term_state[i][t] = false;
+                changed = true;
+                if (!have_stale)
+                {
+                    strlcpy(stale_peer, peer_id_by_idx(term->peer_idx), sizeof(stale_peer));
+                    stale_cap = term->cap;
+                    strlcpy(stale_subtype, term->subtype, sizeof(stale_subtype));
+                    have_stale = true;
+                }
+            }
+        }
+        if (changed)
+            recompute_rules_locked();
+        xSemaphoreGive(s_lock);
+
+        if (have_stale && stale_peer[0])
+            report_peer_unavailable(stale_peer, stale_cap,
+                                    stale_subtype[0] ? stale_subtype : NULL, ESP_ERR_TIMEOUT);
     }
 }
 
@@ -856,9 +790,26 @@ static void automations_event_handler(void *arg, esp_event_base_t base, int32_t 
     }
     else if (id == UMNI_EVENT_PEER_SENSOR_CHANGED && data)
     {
-        // Событие опубликовано для внешних подписчиков; данные уже обновлены
-        // в poll_peer_sensors(). Повторно ничего не делаем.
-        (void)data;
+        um_event_peer_sensor_payload_t *payload = (um_event_peer_sensor_payload_t *)data;
+        if (!payload->peer_id[0])
+        {
+            xSemaphoreGive(s_lock);
+            return;
+        }
+
+        uint8_t idx = peer_find_idx(payload->peer_id);
+        if (idx == PEER_LOCAL)
+            idx = peer_intern(payload->peer_id);
+        if (idx == PEER_INVALID)
+        {
+            xSemaphoreGive(s_lock);
+            return;
+        }
+
+        update_terms_locked(idx, payload->capability,
+                            payload->subtype[0] ? payload->subtype : NULL,
+                            payload->value);
+        recompute_rules_locked();
     }
 
     xSemaphoreGive(s_lock);
@@ -988,6 +939,10 @@ esp_err_t um_automations_init(void)
     if (err != ESP_OK)
         ESP_LOGE(TAG, "Failed to subscribe to sensor events: %s", esp_err_to_name(err));
 
+    err = um_event_subscribe(UMNI_EVENT_PEER_SENSOR_CHANGED, automations_event_handler, NULL);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "Failed to subscribe to peer sensor events: %s", esp_err_to_name(err));
+
     err = um_event_subscribe(UMNI_EVENT_ETH_CONNECTED, network_event_handler, NULL);
     if (err != ESP_OK)
         ESP_LOGW(TAG, "Failed to subscribe to ETH connected: %s", esp_err_to_name(err));
@@ -1006,9 +961,9 @@ esp_err_t um_automations_init(void)
         ESP_LOGE(TAG, "Failed to create peer action task");
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(peer_poll_task, "auto_poll", PEER_POLL_STACK, NULL, 2, NULL) != pdPASS)
+    if (xTaskCreate(peer_watchdog_task, "auto_wd", PEER_WATCHDOG_STACK, NULL, 2, NULL) != pdPASS)
     {
-        ESP_LOGE(TAG, "Failed to create peer poll task");
+        ESP_LOGE(TAG, "Failed to create peer watchdog task");
         return ESP_ERR_NO_MEM;
     }
 

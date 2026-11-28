@@ -438,6 +438,6 @@ direct_dependencies:
 - um_store
 - um_trust
 - um_wifi
-manifest_hash: d3985d8dd66cb6321f94e71c7fb776dfd9f663d9e0b439aa650fb0ab5d827b11
+manifest_hash: a4620c3d373fb4e2129c9ca5183f94ac2bf280566f17eef401093793a6a23e15
 target: esp32
 version: 3.0.0

@@ -293,16 +293,24 @@ static void body_sha256_hex(const uint8_t *body, size_t body_len, char out_hex[6
     bin_to_hex(h, 32, out_hex);
 }
 
+static esp_err_t build_canonical_str(const char *method, const char *path,
+                                     const char *ts, const char *nonce,
+                                     const char *body_hash_hex,
+                                     char *out, size_t out_len)
+{
+    int n = snprintf(out, out_len, "UMNI1\n%s\n%s\n%s\n%s\n%s",
+                     method, path, ts, nonce, body_hash_hex);
+    if (n < 0 || (size_t)n >= out_len)
+        return ESP_ERR_NO_MEM;
+    return ESP_OK;
+}
+
 static esp_err_t build_canonical(httpd_req_t *req, const char *ts,
                                  const char *nonce, const char *body_hash_hex,
                                  char *out, size_t out_len)
 {
-    int n = snprintf(out, out_len, "UMNI1\n%s\n%s\n%s\n%s\n%s",
-                     http_method_str(req->method), req->uri,
-                     ts, nonce, body_hash_hex);
-    if (n < 0 || (size_t)n >= out_len)
-        return ESP_ERR_NO_MEM;
-    return ESP_OK;
+    return build_canonical_str(http_method_str(req->method), req->uri,
+                               ts, nonce, body_hash_hex, out, out_len);
 }
 
 static esp_err_t read_auth_headers(httpd_req_t *req, char *dev, size_t dev_len,
@@ -454,6 +462,51 @@ esp_err_t um_trust_verify_body(httpd_req_t *req,
         ctx->kind = UM_AUTH_PEER;
         strlcpy(ctx->peer_id, dev, sizeof(ctx->peer_id));
     }
+    return ESP_OK;
+}
+
+esp_err_t um_trust_verify_datagram(const uint8_t *body, size_t body_len,
+                                   const char *id, const char *ts_s,
+                                   const char *nonce_s, const char *sig_s)
+{
+    if (!body || !id || !ts_s || !nonce_s || !sig_s)
+        return ESP_ERR_INVALID_ARG;
+
+    const um_trust_peer_t *peer = um_trust_get(id);
+    if (!peer)
+        return ESP_ERR_NOT_FOUND;
+
+    int64_t ts = atoll(ts_s);
+    int64_t now = now_ms();
+    if (llabs(now - ts) > UM_TRUST_TS_WINDOW_MS)
+        return ESP_ERR_INVALID_STATE;
+
+    uint8_t nonce[UM_TRUST_NONCE_LEN];
+    if (hex_to_bin(nonce_s, nonce, sizeof(nonce)) != (int)sizeof(nonce))
+        return ESP_ERR_INVALID_ARG;
+    if (nonce_seen_and_add(id, nonce, now))
+        return ESP_ERR_INVALID_STATE; // replay
+
+    char body_hash_hex[65];
+    body_sha256_hex(body, body_len, body_hash_hex);
+
+    char canonical[768];
+    if (build_canonical_str("UDP", "/event", ts_s, nonce_s, body_hash_hex,
+                            canonical, sizeof(canonical)) != ESP_OK)
+        return ESP_FAIL;
+
+    uint8_t mac[32];
+    esp_err_t e = hmac_sha256(peer->secret, UM_TRUST_SECRET_LEN,
+                              (const uint8_t *)canonical, strlen(canonical), mac);
+    if (e != ESP_OK)
+        return ESP_FAIL;
+
+    uint8_t given[32];
+    if (hex_to_bin(sig_s, given, sizeof(given)) != (int)sizeof(given))
+        return ESP_ERR_INVALID_ARG;
+    if (mbedtls_ct_memcmp(mac, given, 32) != 0)
+        return ESP_ERR_INVALID_RESPONSE;
+
     return ESP_OK;
 }
 
@@ -865,6 +918,7 @@ esp_err_t um_trust_remove(const char *peer_id)
         return ESP_ERR_NOT_FOUND;
     }
 
+    ESP_LOGW(TAG, "Peer removed: %s", peer_id);
     for (int i = idx; i < s_peer_count - 1; i++)
         s_peers[i] = s_peers[i + 1];
     s_peer_count--;
@@ -1071,6 +1125,11 @@ esp_err_t um_trust_init(void)
     return ESP_OK;
 }
 
+const char *um_trust_get_self_id(void)
+{
+    return s_self_id;
+}
+
 /* =====================================================================
    Peer-confirmed pairing (приём «висящего» секрета)
    ===================================================================== */
@@ -1204,6 +1263,15 @@ static esp_err_t peer_resolve_addr(const um_trust_peer_t *peer,
     return ESP_ERR_NOT_FOUND;
 }
 
+esp_err_t um_trust_resolve_peer(const char *peer_id,
+                                char *ip, size_t ip_len, uint16_t *port)
+{
+    const um_trust_peer_t *peer = um_trust_get(peer_id);
+    if (!peer || !ip || ip_len == 0 || !port)
+        return ESP_ERR_INVALID_ARG;
+    return peer_resolve_addr(peer, ip, ip_len, port, false);
+}
+
 /* esp_http_client_perform() в ESP-IDF 6.0 дочитывает тело ответа сам и
  * очищает внутренний кэш, поэтому esp_http_client_read() после perform()
  * возвращает 0. Тело нужно собирать в HTTP_EVENT_ON_DATA. */
@@ -1264,11 +1332,13 @@ static esp_err_t peer_http_event_handler(esp_http_client_event_t *evt)
     return ESP_OK;
 }
 
-esp_err_t um_trust_call_peer(const char *peer_id,
-                             const char *method,
-                             const char *path,
-                             const char *body,
-                             char **resp_out)
+static esp_err_t call_peer_impl(const char *peer_id,
+                                const char *ip_override,
+                                uint16_t port_override,
+                                const char *method,
+                                const char *path,
+                                const char *body,
+                                char **resp_out)
 {
     if (!peer_id || !method || !path)
         return ESP_ERR_INVALID_ARG;
@@ -1291,7 +1361,14 @@ esp_err_t um_trust_call_peer(const char *peer_id,
         uint16_t port = 80;
         int64_t t0 = esp_timer_get_time();
 
-        if (peer_resolve_addr(peer, ip, sizeof(ip), &port, attempt > 0) != ESP_OK)
+        if (ip_override && ip_override[0])
+        {
+            /* Явный адрес нужен на этапе сопряжения: mDNS ещё может не знать
+             * только что добавленного peer, а кэш last_ip пуст. */
+            strlcpy(ip, ip_override, sizeof(ip));
+            port = port_override ? port_override : 80;
+        }
+        else if (peer_resolve_addr(peer, ip, sizeof(ip), &port, attempt > 0) != ESP_OK)
         {
             ESP_LOGW(TAG, "Cannot resolve peer %s", peer_id);
             last_err = ESP_ERR_NOT_FOUND;
@@ -1392,6 +1469,26 @@ esp_err_t um_trust_call_peer(const char *peer_id,
 
     ESP_LOGW(TAG, "Peer %s %s failed after 2 attempts", peer_id, path);
     return last_err;
+}
+
+esp_err_t um_trust_call_peer(const char *peer_id,
+                             const char *method,
+                             const char *path,
+                             const char *body,
+                             char **resp_out)
+{
+    return call_peer_impl(peer_id, NULL, 0, method, path, body, resp_out);
+}
+
+esp_err_t um_trust_call_peer_addr(const char *peer_id,
+                                  const char *ip,
+                                  uint16_t port,
+                                  const char *method,
+                                  const char *path,
+                                  const char *body,
+                                  char **resp_out)
+{
+    return call_peer_impl(peer_id, ip, port, method, path, body, resp_out);
 }
 
 /* =====================================================================
@@ -1666,16 +1763,35 @@ esp_err_t um_trust_ws_pair_consume(httpd_req_t *req, cJSON *in, cJSON **out)
     if (e != ESP_OK)
         return e;
 
-    /* Сообщаем peer'у о себе, чтобы он тоже добавил нас как доверенное */
+    /* Сообщаем peer'у о себе, чтобы он тоже добавил нас как доверенное.
+     * ip/port из запроса необязательны, но спасают, когда mDNS ещё не
+     * знает свежесозданного пира и кэш last_ip пуст. */
+    char peer_ip[UM_TRUST_IP_LEN] = {0};
+    uint16_t peer_port = 80;
+    cJSON *jip = cJSON_GetObjectItem(in, "ip");
+    cJSON *jport = cJSON_GetObjectItem(in, "port");
+    if (cJSON_IsString(jip))
+        strlcpy(peer_ip, jip->valuestring, sizeof(peer_ip));
+    if (cJSON_IsNumber(jport) && jport->valueint > 0 && jport->valueint <= 65535)
+        peer_port = (uint16_t)jport->valueint;
+
     bool confirmed = false;
     char *resp = NULL;
-    if (um_trust_call_peer(peer_id, "POST", "/api/trust/confirm", "{}", &resp) == ESP_OK)
+    esp_err_t confirm_err = um_trust_call_peer_addr(
+        peer_id, peer_ip[0] ? peer_ip : NULL, peer_port,
+        "POST", "/api/trust/confirm", "{}", &resp);
+    if (confirm_err == ESP_OK)
         confirmed = true;
+    else
+        ESP_LOGW(TAG, "Pair confirm to %s failed: %s", peer_id,
+                 esp_err_to_name(confirm_err));
     free(resp);
 
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "peer", peer_id);
     cJSON_AddBoolToObject(o, "confirmed", confirmed);
+    if (!confirmed)
+        cJSON_AddStringToObject(o, "confirm_error", esp_err_to_name(confirm_err));
     *out = o;
     return ESP_OK;
 }

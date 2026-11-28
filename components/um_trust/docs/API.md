@@ -60,8 +60,10 @@ POST /api/trust/pair/consume
 Authorization: Bearer <токен устройства-получателя>
 Content-Type: application/json
 
-{"pair":"umni-a:JBSWY3DPEHPK3PXP..."}
+{"pair":"umni-a:JBSWY3DPEHPK3PXP...","ip":"192.168.88.179","port":80}
 ```
+
+`ip` и `port` необязательны. Они задают адрес отправителя для mutual confirm и нужны, когда mDNS ещё не знает свежего пира, а `last_ip` пуст. Без них используется обычный резолв по mDNS/кэшу.
 
 **Ответ:**
 ```http
@@ -73,6 +75,8 @@ Content-Type: application/json
   }
 }
 ```
+При неудачном confirm добавляется `"confirm_error":"<esp_err>"`, а `"confirmed": false`.
+
 Что происходит внутри:
 1. Получатель декодирует `device_id` и секрет из кода, сохраняет отправителя как peer (права = пусто).
 2. Получатель сам вызывает `отправитель: POST /api/trust/confirm` с подписью этим секретом (взаимный handshake).
@@ -227,6 +231,19 @@ Content-Type: application/json
 | POST `/api/trust/peer/switch` | ✅ | ❌ 403 | вызов peer: `/api/switch` |
 | POST `/api/trust/peer/opentherm` | ✅ | ❌ 403 | вызов peer: `/api/settings` (`opentherm`), право `opentherm` |
 | POST `/api/trust/peer/rf/scan` | ✅ | ❌ 403 | вызов peer: `/api/rf/scan`, право `rf433` |
+
+## UDP-события доверенных устройств
+
+`um_peer_events` использует тот же PSK из `/spiffs/trust.json`, но передаёт
+датчики по UDP на порт `5140` вместо REST:
+
+- подпись: `um_trust_sign()` с method=`UDP`, path=`/event`;
+- проверка: `um_trust_verify_datagram()` — окно времени, nonce ring, HMAC;
+- фильтр на отправителе: `um_trust_peer_has(peer_id, cap_name)`;
+- после проверки `last_ip` отправителя обновляется, HTTP-порт остаётся 80.
+
+`POST /api/trust/peer/state` сохранён для ручной диагностики и UI, но автоматизации
+его больше не вызывают.
 
 ## Связь с другими компонентами
 

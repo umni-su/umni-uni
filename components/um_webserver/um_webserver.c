@@ -101,7 +101,7 @@ typedef struct
 
 /* httpd_stop() не освобождает user_ctx зарегистрированных хендлеров,
  * поэтому контексты храняться здесь и освобождаются при остановке сервера. */
-#define UM_WEBSERVER_MAX_URI_CTX 32
+#define UM_WEBSERVER_MAX_URI_CTX 34
 static rest_server_context_t *s_rest_context = NULL;
 static void *s_uri_ctx[UM_WEBSERVER_MAX_URI_CTX];
 static size_t s_uri_ctx_count = 0;
@@ -2608,10 +2608,10 @@ esp_err_t um_webserver_start(void)
     strlcpy(s_rest_context->base_path, base_path, sizeof(s_rest_context->base_path));
 
     config.uri_match_fn = httpd_uri_match_wildcard;
-    config.max_uri_handlers = 20;
-#if UM_FEATURE_ENABLED(TRUST)
-    config.max_uri_handlers += 10;
-#endif
+    /* 32 статических registration + TRUST/proxy + wildcard-слоты.
+     * 20+10 уже не хватало: httpd молча пропускал последние хендлеры. */
+    config.max_uri_handlers = 64;
+    ESP_LOGI(REST_TAG, "HTTP max_uri_handlers=%d", config.max_uri_handlers);
     config.stack_size = 8192;
     config.max_open_sockets = CONFIG_LWIP_MAX_SOCKETS - 3; // Максимум открытых сокетов (по умолчанию CONFIG_LWIP_MAX_SOCKETS)
     config.lru_purge_enable = true;                        // Включить LRU очистку старых соединений

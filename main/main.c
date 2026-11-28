@@ -77,6 +77,7 @@
 
 #if UM_FEATURE_ENABLED(TRUST)
 #include "um_trust.h"
+#include "um_peer_events.h"
 #endif
 
 static const char *TAG = "main";
@@ -559,6 +560,11 @@ void app_main(void)
 #endif
 
     um_network_init();
+
+#if UM_FEATURE_ENABLED(TRUST)
+    /* UDP-сокеты можно создавать только после инициализации TCP/IP стека. */
+    um_peer_events_init();
+#endif
 
 #if UM_FEATURE_ENABLED(NTC1) || UM_FEATURE_ENABLED(NTC2) || UM_FEATURE_ENABLED(AI1) || UM_FEATURE_ENABLED(AI2)
     esp_err_t ret_adc = um_adc_common_init();

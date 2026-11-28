@@ -60,6 +60,7 @@ extern "C"
     esp_err_t um_trust_init(void);
 
     /* === Peers === */
+    const char *um_trust_get_self_id(void);
     const um_trust_peer_t *um_trust_get(const char *peer_id);
     int um_trust_list(const um_trust_peer_t **out, int max);
     esp_err_t um_trust_add_or_update(const um_trust_peer_t *peer);
@@ -106,6 +107,21 @@ extern "C"
                                    um_auth_ctx_t *ctx);
 
     /**
+     * @brief Проверить подписанную UDP-датаграмму от доверенного устройства.
+     *
+     * Использует тот же HMAC-секрет и nonce ring, что и HTTP-запросы.
+     * Каноническая строка строится с method="UDP" и path="/event".
+     *
+     * @param body Тело, которым подписана датаграмма (без поля `s`)
+     *
+     * @return ESP_ERR_INVALID_STATE — replay/просроченный ts,
+     *         ESP_ERR_INVALID_RESPONSE — HMAC не совпал.
+     */
+    esp_err_t um_trust_verify_datagram(const uint8_t *body, size_t body_len,
+                                       const char *id, const char *ts_s,
+                                       const char *nonce_s, const char *sig_s);
+
+    /**
      * @brief Проверить admin-HMAC для потоковых запросов (OTA).
      *
      * Тело нельзя прочитать до проверки, поэтому клиент обязан прислать
@@ -125,11 +141,26 @@ extern "C"
     bool um_trust_enforce(const um_auth_ctx_t *ctx, httpd_req_t *req, cJSON *input);
 
     /* === HTTP-клиент к peer'у === */
+    esp_err_t um_trust_resolve_peer(const char *peer_id,
+                                    char *ip, size_t ip_len, uint16_t *port);
+
     esp_err_t um_trust_call_peer(const char *peer_id,
                                  const char *method,
                                  const char *path,
                                  const char *body,
                                  char **resp_out);
+
+    /**
+     * @brief Как um_trust_call_peer(), но с явным IP вместо mDNS-резолва.
+     * Используется при сопряжении, когда last_ip ещё неизвестен.
+     */
+    esp_err_t um_trust_call_peer_addr(const char *peer_id,
+                                      const char *ip,
+                                      uint16_t port,
+                                      const char *method,
+                                      const char *path,
+                                      const char *body,
+                                      char **resp_out);
 
     /**
      * @brief Выполнить действие на доверенном устройстве.
