@@ -199,8 +199,25 @@ static esp_err_t sse_handler(httpd_req_t *req)
     return httpd_resp_send_chunk(req, start_msg, strlen(start_msg));
 }
 
+void um_sse_server_deinit(void)
+{
+    if (sse_ping_timer)
+    {
+        xTimerStop(sse_ping_timer, 0);
+        xTimerDelete(sse_ping_timer, 0);
+        sse_ping_timer = NULL;
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        client_fds[i] = -1;
+    _server = NULL;
+    sse_initialized = false;
+}
+
 void um_sse_server_init(httpd_handle_t server, const char *uri)
 {
+    // Гарантируем ровно один таймер и чистое состояние между стартами
+    um_sse_server_deinit();
+
     _server = server;
     for (int i = 0; i < MAX_CLIENTS; i++)
         client_fds[i] = -1;

@@ -95,6 +95,38 @@ typedef struct
     esp_err_t (*process_data)(httpd_req_t *, cJSON *, cJSON **);
 } post_ctx_t;
 
+/* httpd_stop() не освобождает user_ctx зарегистрированных хендлеров,
+ * поэтому контексты храняться здесь и освобождаются при остановке сервера. */
+#define UM_WEBSERVER_MAX_URI_CTX 32
+static rest_server_context_t *s_rest_context = NULL;
+static void *s_uri_ctx[UM_WEBSERVER_MAX_URI_CTX];
+static size_t s_uri_ctx_count = 0;
+
+static void um_webserver_free_uri_ctxs(void)
+{
+    for (size_t i = 0; i < s_uri_ctx_count; i++)
+    {
+        free(s_uri_ctx[i]);
+        s_uri_ctx[i] = NULL;
+    }
+    s_uri_ctx_count = 0;
+}
+
+static void *um_webserver_alloc_uri_ctx(size_t size)
+{
+    if (s_uri_ctx_count >= UM_WEBSERVER_MAX_URI_CTX)
+    {
+        ESP_LOGE(REST_TAG, "Too many URI handlers (%d)", UM_WEBSERVER_MAX_URI_CTX);
+        return NULL;
+    }
+    void *ctx = calloc(1, size);
+    if (ctx)
+    {
+        s_uri_ctx[s_uri_ctx_count++] = ctx;
+    }
+    return ctx;
+}
+
 // Простая HTML страница для теста, если нет SD карты
 static const char *TEST_HTML =
     "<!DOCTYPE html><html><head><title>UM WebServer</title>"
@@ -344,7 +376,7 @@ esp_err_t um_webserver_register_get(const char *uri, esp_err_t (*data_func)(http
     }
 
     // Создаем контекст
-    get_ctx_t *ctx = malloc(sizeof(get_ctx_t));
+    get_ctx_t *ctx = um_webserver_alloc_uri_ctx(sizeof(get_ctx_t));
     if (!ctx)
     {
         return ESP_ERR_NO_MEM;
@@ -368,7 +400,7 @@ esp_err_t um_webserver_register_post(const char *uri,
     if (!server || !uri || !process_func)
         return ESP_ERR_INVALID_ARG;
 
-    post_ctx_t *ctx = malloc(sizeof(post_ctx_t));
+    post_ctx_t *ctx = um_webserver_alloc_uri_ctx(sizeof(post_ctx_t));
     if (!ctx)
         return ESP_ERR_NO_MEM;
     ctx->process_data = process_func;
@@ -389,7 +421,7 @@ esp_err_t um_webserver_register_put(const char *uri,
     if (!server || !uri || !process_func)
         return ESP_ERR_INVALID_ARG;
 
-    post_ctx_t *ctx = malloc(sizeof(post_ctx_t));
+    post_ctx_t *ctx = um_webserver_alloc_uri_ctx(sizeof(post_ctx_t));
     if (!ctx)
         return ESP_ERR_NO_MEM;
     ctx->process_data = process_func;
@@ -414,7 +446,7 @@ esp_err_t um_webserver_register_delete(const char *uri, esp_err_t (*data_func)(h
     }
 
     // Создаем контекст
-    get_ctx_t *ctx = malloc(sizeof(get_ctx_t));
+    get_ctx_t *ctx = um_webserver_alloc_uri_ctx(sizeof(get_ctx_t));
     if (!ctx)
     {
         return ESP_ERR_NO_MEM;
@@ -1020,15 +1052,48 @@ static esp_err_t um_webserver_get_automations(httpd_req_t *req, cJSON **output)
 #endif
 }
 
+#if UM_FEATURE_ENABLED(AUTOMATIONS)
+/**
+ * @brief Проверить базовую структуру правила (формат if.type / if.rules)
+ *
+ * Детальную проверку условий и действий выполняет um_automations.
+ */
+static esp_err_t um_webserver_validate_automation_rule(cJSON *input)
+{
+    cJSON *if_obj = cJSON_GetObjectItem(input, "if");
+    cJSON *then_arr = cJSON_GetObjectItem(input, "then");
+
+    if (!cJSON_IsObject(if_obj) || !cJSON_IsArray(then_arr) ||
+        cJSON_GetArraySize(then_arr) == 0)
+    {
+        ESP_LOGW(REST_TAG, "Automation rule requires 'if' object and non-empty 'then' array");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    cJSON *type = cJSON_GetObjectItem(if_obj, "type");
+    cJSON *rules = cJSON_GetObjectItem(if_obj, "rules");
+
+    if (!cJSON_IsString(type) ||
+        (strcmp(type->valuestring, "any") != 0 && strcmp(type->valuestring, "all") != 0) ||
+        !cJSON_IsArray(rules) || cJSON_GetArraySize(rules) == 0)
+    {
+        ESP_LOGW(REST_TAG, "Automation condition requires 'type' (any|all) and non-empty 'rules' array");
+        return ESP_ERR_INVALID_ARG;
+    }
+    return ESP_OK;
+}
+#endif
+
 /**
  * @brief POST /api/automations - Добавить новое правило
  *
  * JSON формат:
  * {
  *   "if": {
- *     "capability": "ntc1",
- *     "op": ">",
- *     "value": 30.0
+ *     "type": "any",
+ *     "rules": [
+ *       { "capability": "ntc1", "op": ">", "value": 30.0 }
+ *     ]
  *   },
  *   "then": [
  *     { "capability": "out1", "action": 1 }
@@ -1041,34 +1106,13 @@ static esp_err_t um_webserver_get_automations(httpd_req_t *req, cJSON **output)
 static esp_err_t um_webserver_post_automations(httpd_req_t *req, cJSON *input, cJSON **output)
 {
 #if UM_FEATURE_ENABLED(AUTOMATIONS)
-    // Проверяем наличие обязательных полей
-    cJSON *if_obj = cJSON_GetObjectItem(input, "if");
-    cJSON *then_arr = cJSON_GetObjectItem(input, "then");
-
-    if (!if_obj || !then_arr)
+    esp_err_t err = um_webserver_validate_automation_rule(input);
+    if (err != ESP_OK)
     {
-        return ESP_ERR_INVALID_ARG;
+        return err;
     }
 
-    // Проверяем структуру "if"
-    cJSON *cap = cJSON_GetObjectItem(if_obj, "capability");
-    cJSON *op = cJSON_GetObjectItem(if_obj, "op");
-    cJSON *val = cJSON_GetObjectItem(if_obj, "value");
-
-    if (!cap || !cJSON_IsString(cap) ||
-        !op || !cJSON_IsString(op) ||
-        !val || !cJSON_IsNumber(val))
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    // Проверяем "then" массив
-    if (!cJSON_IsArray(then_arr) || cJSON_GetArraySize(then_arr) == 0)
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    esp_err_t err = um_automations_add_rule(input);
+    err = um_automations_add_rule(input);
 
     if (err == ESP_OK)
     {
@@ -1116,34 +1160,13 @@ static esp_err_t um_webserver_put_automations(httpd_req_t *req, cJSON *input, cJ
         return ESP_ERR_INVALID_ARG;
     }
 
-    // Проверяем наличие обязательных полей
-    cJSON *if_obj = cJSON_GetObjectItem(input, "if");
-    cJSON *then_arr = cJSON_GetObjectItem(input, "then");
-
-    if (!if_obj || !then_arr)
+    esp_err_t err = um_webserver_validate_automation_rule(input);
+    if (err != ESP_OK)
     {
-        return ESP_ERR_INVALID_ARG;
+        return err;
     }
 
-    // Проверяем структуру "if"
-    cJSON *cap = cJSON_GetObjectItem(if_obj, "capability");
-    cJSON *op = cJSON_GetObjectItem(if_obj, "op");
-    cJSON *val = cJSON_GetObjectItem(if_obj, "value");
-
-    if (!cap || !cJSON_IsString(cap) ||
-        !op || !cJSON_IsString(op) ||
-        !val || !cJSON_IsNumber(val))
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    // Проверяем "then" массив
-    if (!cJSON_IsArray(then_arr) || cJSON_GetArraySize(then_arr) == 0)
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    esp_err_t err = um_automations_update_rule(rule_id, input);
+    err = um_automations_update_rule(rule_id, input);
 
     if (err == ESP_OK)
     {
@@ -2491,7 +2514,17 @@ esp_err_t um_webserver_mark_ota(void)
  */
 esp_err_t um_webserver_start(void)
 {
+    if (server)
+    {
+        return ESP_OK;
+    }
+
     ESP_LOGI(WEBSERVER_TAG, "Starting web-server");
+
+    // Чистим возможные остатки после неудачного предыдущего старта
+    um_webserver_free_uri_ctxs();
+    free(s_rest_context);
+    s_rest_context = NULL;
 
     // Конфигурация сервера
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -2503,9 +2536,9 @@ esp_err_t um_webserver_start(void)
 #endif
 
     REST_CHECK(base_path, "wrong base path", err);
-    rest_server_context_t *rest_context = calloc(1, sizeof(rest_server_context_t));
-    REST_CHECK(rest_context, "No memory for rest context", err);
-    strlcpy(rest_context->base_path, base_path, sizeof(rest_context->base_path));
+    s_rest_context = calloc(1, sizeof(*s_rest_context));
+    REST_CHECK(s_rest_context, "No memory for rest context", err);
+    strlcpy(s_rest_context->base_path, base_path, sizeof(s_rest_context->base_path));
 
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.max_uri_handlers = 20;
@@ -2573,7 +2606,7 @@ esp_err_t um_webserver_start(void)
         .uri = "/",
         .method = HTTP_GET,
         .handler = um_webserver_static_handler,
-        .user_ctx = rest_context};
+        .user_ctx = s_rest_context};
     httpd_register_uri_handler(server, &root_uri);
 
     // Обработчик для index.html
@@ -2581,14 +2614,17 @@ esp_err_t um_webserver_start(void)
         .uri = "/*",
         .method = HTTP_GET,
         .handler = um_webserver_static_handler,
-        .user_ctx = rest_context};
+        .user_ctx = s_rest_context};
     httpd_register_uri_handler(server, &index_uri);
 
     ESP_LOGI(WEBSERVER_TAG, "Web-server started successfully");
 
     return ESP_OK;
 err_start:
-    free(rest_context);
+    server = NULL;
+    free(s_rest_context);
+    s_rest_context = NULL;
+    um_webserver_free_uri_ctxs();
 err:
     return ESP_FAIL;
 }
@@ -2598,12 +2634,21 @@ err:
  */
 esp_err_t um_webserver_stop(void)
 {
+    // Сначала останавливаем SSE: его таймер ссылается на сервер
+    um_sse_server_deinit();
+
     if (server)
     {
         ESP_LOGI(WEBSERVER_TAG, "Stopping web-server");
         httpd_stop(server);
         server = NULL;
     }
+
+    // IDF не освобождает user_ctx хендлеров — делаем это сами
+    free(s_rest_context);
+    s_rest_context = NULL;
+    um_webserver_free_uri_ctxs();
+
     return ESP_OK;
 }
 

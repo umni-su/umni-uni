@@ -14,7 +14,7 @@ extern "C"
 #define UM_AUTOMATIONS_MAX_RULES 20   // Максимум правил
 #define UM_AUTOMATIONS_MAX_ACTIONS 5  // Максимум действий на правило
 #define UM_AUTOMATIONS_MAX_TERMS 4    // Максимум условий в if.rules
-#define UM_AUTOMATIONS_MAX_PEERS 8    //Peer-ов, используемых в автоматизациях
+#define UM_AUTOMATIONS_MAX_PEERS 8    // Peer-ов, используемых в автоматизациях
 #define UM_AUTOMATIONS_PEER_ID_MAX 32 // Длина ID устройства
 
     typedef enum
@@ -33,17 +33,17 @@ extern "C"
     typedef struct
     {
         uint8_t peer_idx;
-        uint32_t cap;               // UM_CAP_*
-        char subtype[32];           // serial onewire, "ch"/"dhw" и т.д.
+        uint32_t cap;     // UM_CAP_*
+        char subtype[32]; // serial onewire, "ch"/"dhw" и т.д.
         um_automation_op_t op;
-        float value;                // Пороговое значение
-        float hysteresis;           // Гистерезис, 0 = выключен
+        double value;      // Пороговое значение
+        double hysteresis; // Гистерезис, 0 = выключен
     } um_automation_term_t;
 
     /** Условие правила: тип any (ИЛИ) или all (И), список условий в if.rules. */
     typedef struct
     {
-        bool use_or;                // true = any, false = all
+        bool use_or; // true = any, false = all
         uint8_t term_count;
         um_automation_term_t terms[UM_AUTOMATIONS_MAX_TERMS];
     } um_automation_condition_t;
@@ -51,10 +51,10 @@ extern "C"
     /** Действие в then/else. peer_idx == 0 — локальное устройство. */
     typedef struct
     {
-        uint32_t cap;               // UM_CAP_*
-        char subtype[8];            // "ch" / "dhw" для opentherm
-        uint8_t action;             // 0 или 1
-        uint8_t peer_idx;           // 0 = локально
+        uint32_t cap;     // UM_CAP_*
+        char subtype[8];  // "ch" / "dhw" для opentherm
+        uint8_t action;   // 0 или 1
+        uint8_t peer_idx; // 0 = локально
     } um_automation_action_t;
 
     typedef struct

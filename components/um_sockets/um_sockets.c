@@ -128,6 +128,9 @@ static void discovery_timer_cb(TimerHandle_t xTimer)
 
 esp_err_t um_sockets_init(uint16_t port)
 {
+    if (udp_socket_ready)
+        return ESP_OK;
+
     socket_port = port;
     // Гарантируем, что mDNS запущен
     esp_err_t err = um_helpers_mdns_init();

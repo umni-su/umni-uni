@@ -116,7 +116,6 @@ static uint8_t peer_intern(const char *id)
     strcpy(s_peer_ids[s_peer_count], id);
     s_peer_count++;
     return s_peer_count;
-
 }
 
 static void clear_rule_state(uint8_t idx)
@@ -266,14 +265,14 @@ static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
         return ESP_ERR_INVALID_ARG;
     }
     out->cap = c;
-    out->value = (float)value->valuedouble;
+    out->value = value->valuedouble;
 
     cJSON *op = cJSON_GetObjectItem(json, "op");
     out->op = cJSON_IsString(op) ? op_from_string(op->valuestring) : UM_AUTO_OP_EQUAL;
 
     cJSON *hyst = cJSON_GetObjectItem(json, "hysteresis");
     if (cJSON_IsNumber(hyst))
-        out->hysteresis = (float)hyst->valuedouble;
+        out->hysteresis = hyst->valuedouble;
 
     cJSON *subtype = cJSON_GetObjectItem(json, "subtype");
     if (cJSON_IsString(subtype) && subtype->valuestring[0])
@@ -973,7 +972,8 @@ esp_err_t um_automations_init(void)
     if (!s_enabled)
     {
         ESP_LOGI(TAG, "Automations disabled by NVS flag autdis=%d: rules loaded for API only, "
-                      "subscriptions and tasks skipped", (int)disabled);
+                      "subscriptions and tasks skipped",
+                 (int)disabled);
         return ESP_OK;
     }
 
