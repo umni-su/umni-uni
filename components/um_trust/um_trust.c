@@ -19,6 +19,7 @@
 #include "esp_http_client.h"
 #include "mbedtls/md.h"
 #include "mbedtls/constant_time.h"
+#include "lwip/sockets.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -1115,6 +1116,27 @@ const char *um_trust_get_self_id(void)
     return s_self_id;
 }
 
+static bool httpd_req_get_peer_ip(httpd_req_t *req, char *ip, size_t ip_len)
+{
+    if (!req || !ip || ip_len < 16)
+        return false;
+
+    int fd = httpd_req_to_sockfd(req);
+    struct sockaddr_storage addr = {0};
+    socklen_t addr_len = sizeof(addr);
+    if (getpeername(fd, (struct sockaddr *)&addr, &addr_len) != 0)
+        return false;
+
+    if (addr.ss_family == AF_INET)
+    {
+        struct sockaddr_in *a = (struct sockaddr_in *)&addr;
+        uint8_t *b = (uint8_t *)&a->sin_addr.s_addr;
+        snprintf(ip, ip_len, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+        return true;
+    }
+    return false;
+}
+
 /* =====================================================================
    Peer-confirmed pairing (приём «висящего» секрета)
    ===================================================================== */
@@ -1202,12 +1224,20 @@ esp_err_t um_trust_pair_confirm(httpd_req_t *req,
     if (um_trust_add_or_update(&p) != ESP_OK)
         return ESP_FAIL;
 
+    char peer_ip[UM_TRUST_IP_LEN] = {0};
+    if (httpd_req_get_peer_ip(req, peer_ip, sizeof(peer_ip)))
+    {
+        esp_err_t ip_err = um_trust_update_ip_and_save(dev, peer_ip, 80);
+        if (ip_err != ESP_OK)
+            ESP_LOGW(TAG, "Paired peer %s IP save failed: %s", dev, esp_err_to_name(ip_err));
+    }
+
     if (ctx)
     {
         ctx->kind = UM_AUTH_PEER;
         strlcpy(ctx->peer_id, dev, sizeof(ctx->peer_id));
     }
-    ESP_LOGI(TAG, "Paired: registered peer %s", dev);
+    ESP_LOGI(TAG, "Paired: registered peer %s (ip=%s)", dev, peer_ip[0] ? peer_ip : "-");
     return ESP_OK;
 }
 
@@ -1449,6 +1479,8 @@ static esp_err_t call_peer_impl(const char *peer_id,
             *resp_out = resp_ctx.buf; // вызывающий освобождает
         else
             free(resp_ctx.buf);
+
+        um_trust_update_ip_and_save(peer_id, ip, port);
         return ESP_OK;
     }
 
