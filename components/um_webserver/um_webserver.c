@@ -2336,11 +2336,14 @@ static esp_err_t um_webserver_ota_update_handler(httpd_req_t *req, const uint8_t
         if (req->content_len > 0)
         {
             int progress = (total_received * 100) / req->content_len;
-            if (progress % 100 == 0 && progress > 0 && progress != last_progress)
+            if (progress % 20 == 0 && progress > 0 && progress != last_progress)
             {
                 last_progress = progress;
                 ESP_LOGI(OTA_TAG, "OTA progress: %d%% (%zu/%zu bytes)",
                          progress, total_received, req->content_len);
+#if UM_FEATURE_ENABLED(BUZZER)
+                um_buzzer_beep_in_task(1, 60, 0);
+#endif
             }
         }
     }
