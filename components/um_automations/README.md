@@ -167,7 +167,7 @@ curl -s -X PUT http://192.168.88.178/api/trust/peer \
   с последними известными значениями. Дубликаты отсекаются по nonce ring.
 - Если от peer нет событий дольше 90 с, watchdog помечает его условия как
   невалидные (`false`), публикует `UMNI_EVENT_PEER_UNAVAILABLE` и пишет
-  warning в лог. TODO под подключение push/syslog/SSE остаётся в силе.
+  warning в лог. TODO под подключение push/syslog остаётся в силе.
 - Peer-действия (`then`/`else` с `peer`) по-прежнему выполняются через REST
   и ждут `UMNI_EVENT_ETH_CONNECTED` / `UMNI_EVENT_WIFI_CONNECTED`.
 - peer-значения не публикуются в `UMNI_EVENT_SENSOR_CHANGED`, чтобы избежать

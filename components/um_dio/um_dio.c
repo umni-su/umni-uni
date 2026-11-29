@@ -20,10 +20,6 @@
 #include "um_events.h"
 #include "um_capabilities.h"
 
-#if UM_FEATURE_ENABLED(MQTT)
-#include "um_mqtt.h"
-#endif
-
 static const char *TAG = "um_dio";
 
 /* I2C device descriptors */
@@ -171,15 +167,6 @@ static void input_monitor_task(void *arg)
                                              &payload,
                                              sizeof(um_event_sensor_payload_t),
                                              portMAX_DELAY);
-#if UM_FEATURE_ENABLED(MQTT)
-                            um_capability_t cap = (um_capability_t)(UM_CAP_INP1 + i); // тк объявлены друг за другом!
-                            um_mqtt_sensor_payload_t payload = {
-                                .category = UM_MQTT_TOPIC_INPUTS,
-                                .capability = cap,
-                                .serial = NULL,
-                                .value = state};
-                            um_mqtt_publish_sensor_payload(payload, 0, 0);
-#endif
                         }
 #endif
                     }
@@ -616,14 +603,6 @@ esp_err_t um_dio_set_output(um_do_port_index_t output_idx, um_do_level_t level)
                          &payload,
                          sizeof(um_event_sensor_payload_t),
                          portMAX_DELAY);
-#if UM_FEATURE_ENABLED(MQTT)
-        um_mqtt_sensor_payload_t payload = {
-            .category = UM_MQTT_TOPIC_OUTPUTS,
-            .capability = cap,
-            .serial = NULL,
-            .value = level};
-        um_mqtt_publish_sensor_payload(payload, 0, 0);
-#endif
     }
 
     return res;

@@ -55,11 +55,6 @@ extern "C"
 #define UM_NVS_KEY_OT_OTC "ototc"
 #define UM_NVS_KEY_OT_HCR "othcr"
 #define UM_NVS_KEY_OUTPUTS_DATA "outputs"
-#define UM_NVS_KEY_MQTT_ENABLED "mqen"
-#define UM_NVS_KEY_MQTT_HOST "mqhost"
-#define UM_NVS_KEY_MQTT_PORT "mqport"
-#define UM_NVS_KEY_MQTT_USER "mquser"
-#define UM_NVS_KEY_MQTT_PWD "mqpwd"
 #define UM_NVS_KEY_WEBHOOKS "whk"
 #define UM_NVS_KEY_WEBHOOKS_URL "whkurl"
 #define UM_NVS_KEY_OPENCOLLECTORS "ocols"
@@ -83,8 +78,6 @@ extern "C"
 #define UM_NVS_DEFAULT_OT_MOD 99
 #define UM_NVS_DEFAULT_OT_OTC 0
 #define UM_NVS_DEFAULT_OUTPUTS_DATA 0
-#define UM_NVS_DEFAULT_MQTT_ENABLED 0
-#define UM_NVS_DEFAULT_MQTT_PORT 1883
 #define UM_NVS_DEFAULT_WEBHOOKS 0
 #define UM_NVS_DEFAULT_SOCKET_PORT 514
 #define UM_NVS_DEFAULT_AUTOMATIONS_DISABLED 0
@@ -377,20 +370,6 @@ extern "C"
 
     /* Outputs Setters */
     esp_err_t um_nvs_set_outputs_data(uint8_t data);
-
-    /* MQTT Getters */
-    esp_err_t um_nvs_get_mqtt_enabled(bool *enabled);
-    esp_err_t um_nvs_get_mqtt_host(char **host);
-    esp_err_t um_nvs_get_mqtt_port(uint16_t *port);
-    esp_err_t um_nvs_get_mqtt_username(char **username);
-    esp_err_t um_nvs_get_mqtt_password(char **password);
-
-    /* MQTT Setters */
-    esp_err_t um_nvs_set_mqtt_enabled(bool enabled);
-    esp_err_t um_nvs_set_mqtt_host(const char *host);
-    esp_err_t um_nvs_set_mqtt_port(uint16_t port);
-    esp_err_t um_nvs_set_mqtt_username(const char *username);
-    esp_err_t um_nvs_set_mqtt_password(const char *password);
 
     /* Webhooks Getters */
     esp_err_t um_nvs_get_webhooks_enabled(bool *enabled);

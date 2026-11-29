@@ -572,7 +572,7 @@ static void report_peer_unavailable(const char *peer_id, uint32_t cap,
     payload.err = (int)err;
     payload.age_ms = 0;
 
-    // TODO: подключить push / syslog / SSE (um_webhooks, um_sse_server),
+    // TODO: подключить push / syslog (um_webhooks, um_sockets),
     // подписавшись на UMNI_EVENT_PEER_UNAVAILABLE.
     um_event_publish(UMNI_EVENT_PEER_UNAVAILABLE, &payload, sizeof(payload), 0);
 }

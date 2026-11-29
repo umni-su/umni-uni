@@ -1,6 +1,6 @@
 #include "um_rf433.h"
 #include "um_rf433_config.h"
-#include "um_mqtt.h"
+#include "um_capabilities.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <freertos/queue.h>

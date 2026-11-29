@@ -148,7 +148,7 @@ Select-String -Path build/CMakeCache.txt -Pattern '^UMNI_DEVICE:'
 ### `UMNI_DEVICE` vs `CONFIG_UM_FEATURE_*`
 
 - `UMNI_DEVICE` — только выбор файла defaults и строка-идентификатор в коде
-  (например, `um_mqtt_register_device(UMNI_DEVICE)`). Сам по себе он ничего не
+  (например, используется в логах/регистрации устройства). Сам по себе он ничего не
   включает.
 - Состав функций определяют `CONFIG_UM_FEATURE_*` из профиля.
 - Распиновку и параметры задают `CONFIG_UM_CFG_*` (см. `main/Kconfig.projbuild`).
@@ -174,7 +174,6 @@ Select-String -Path build/CMakeCache.txt -Pattern '^UMNI_DEVICE:'
 | --- | :---: | :---: | :---: |
 | `UM_FEATURE_ETHERNET` | y | y | — |
 | `UM_FEATURE_WIFI` | y | y | — |
-| `UM_FEATURE_MQTT` | n | n | — |
 | `UM_FEATURE_WEBSERVER` | y | y | — |
 | `UM_FEATURE_WEBHOOKS` | y | y | — |
 | `UM_FEATURE_TRUST` | y | y | — |
@@ -191,7 +190,6 @@ Select-String -Path build/CMakeCache.txt -Pattern '^UMNI_DEVICE:'
 | `UM_FEATURE_OUT1`…`OUT8` | y×8 | y, y, y, y, n, n, n, n | — |
 | `UM_FEATURE_NTC` / `NTC1` / `NTC2` | y / y / y | y / y / y | — |
 | `UM_FEATURE_AI` / `AI1` / `AI2` | y / y / y | n / n / n | — |
-| `UM_FEATURE_SDCARD` | n | n | — |
 | `UM_FEATURE_AUTOMATIONS` | y | y | y* |
 | `UM_FEATURE_CRON` | y | y | — |
 
@@ -555,12 +553,12 @@ build/                         артефакты сборки (в git не хр
 | `um_capabilities` | реестр включённых возможностей устройства |
 | `um_nvs`, `um_storage`, `um_store` | NVS, SPIFFS (`/spiffs`), JSON-хранилище |
 | `um_network`, `um_wifi`, `um_ethernet` | сеть: Wi-Fi и W5500 (SPI) |
-| `um_sockets`, `um_sse_server`, `um_webserver` | TCP-сокеты, SSE, REST API + OTA |
-| `um_webhooks`, `um_trust`, `um_mqtt` | вебхуки, доверенное управление (HMAC), MQTT |
+| `um_sockets`, `um_webserver` | TCP-сокеты, syslog-события, REST API + OTA |
+| `um_webhooks`, `um_trust` | вебхуки, доверенное управление (HMAC) |
 | `um_dio`, `um_opencollectors`, `um_buzzer`, `um_alarm` | дискретные входы/выходы PCF8574, OC, buzzer, alarm |
 | `um_adc_common`, `um_adc`, `um_ntc` | аналоговые входы и NTC |
 | `um_onewire`, `um_opentherm`, `um_rf433` | 1-Wire (DS18x20), OpenTherm, RF433 |
-| `um_sd`, `um_automations` | microSD (SPI), автоматизации |
+| `um_automations` | автоматизации |
 | `um_cron`, `um_helpers` | планировщик по расписанию (только после NTP), SNTP, mDNS, время |
 
 Подробности по API — в `README.md` соответствующего компонента.

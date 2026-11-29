@@ -9,8 +9,8 @@ dependencies:
   um_cron:
     path: ../um_cron
     version: "*"
-  um_sse_server:
-    path: ../um_sse_server
+  um_sockets:
+    path: ../um_sockets
     version: "*"
   um_nvs:
     path: ../um_nvs
@@ -21,8 +21,6 @@ dependencies:
   um_capabilities:
     path: ../um_capabilities
     version: "*"
-  um_sd:
-    path: ../um_sd
   um_buzzer:
     path: ../um_buzzer
     version: "*"

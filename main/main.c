@@ -8,7 +8,6 @@
 #include "um_nvs.h"
 #include "um_capabilities.h"
 #include "um_helpers.h"
-#include "um_sse_server.h"
 #include "um_sockets.h"
 #include "um_network.h"
 #include "um_automations.h"
@@ -71,10 +70,6 @@
 #include "um_rf433_config.h"
 #endif
 
-#if UM_FEATURE_ENABLED(MQTT)
-#include "um_mqtt.h"
-#endif
-
 #if UM_FEATURE_ENABLED(TRUST)
 #include "um_trust.h"
 #include "um_peer_events.h"
@@ -93,6 +88,65 @@ TaskHandle_t um_sensors_task_handle = NULL;
 // ========== ОЧЕРЕДЬ ДЛЯ СЕНСОРОВ ==========
 static QueueHandle_t sensor_queue = NULL;
 static TaskHandle_t publisher_task_handle = NULL;
+
+static void um_log_task_stack(const char *name, TaskHandle_t handle)
+{
+    if (handle == NULL)
+    {
+        return;
+    }
+
+    UBaseType_t watermark_words = uxTaskGetStackHighWaterMark(handle);
+    ESP_LOGI("STACK", "%-16s watermark: %4u words (%5u bytes free, min ever)",
+             name,
+             (unsigned)watermark_words,
+             (unsigned)(watermark_words * sizeof(StackType_t)));
+}
+
+static void um_log_known_task_stacks(void)
+{
+    static const char *task_names[] = {
+        "sensor_pub",
+        "um_main_device",
+        "auto_act",
+        "auto_wd",
+        "peer_evt",
+        "peer_pub",
+        "cron",
+        "alarm_task",
+        "rf433_search",
+        "opentherm",
+        "buzzer_task",
+        "input_monitor",
+        "sys_evt",
+        "Tmr Svc",
+        "httpd",
+        "tiT",
+    };
+
+    ESP_LOGI("STACK", "==== FreeRTOS stack watermarks ====");
+
+    um_log_task_stack("sensor_pub", publisher_task_handle);
+    um_log_task_stack("um_main_device", um_sensors_task_handle);
+
+#if INCLUDE_xTaskGetHandle == 1
+    for (size_t i = 0; i < sizeof(task_names) / sizeof(task_names[0]); i++)
+    {
+        TaskHandle_t handle = xTaskGetHandle(task_names[i]);
+        if (handle == NULL || handle == publisher_task_handle || handle == um_sensors_task_handle)
+        {
+            continue;
+        }
+        um_log_task_stack(task_names[i], handle);
+    }
+#else
+    ESP_LOGI("STACK", "xTaskGetHandle unavailable (INCLUDE_xTaskGetHandle!=1)");
+#endif
+
+    ESP_LOGI("STACK", "Free heap: %lu, min free heap: %lu",
+             (unsigned long)esp_get_free_heap_size(),
+             (unsigned long)esp_get_minimum_free_heap_size());
+}
 
 typedef struct
 {
@@ -145,9 +199,6 @@ static void publisher_task(void *pvParameters)
                 {
                     um_webhooks_post_string_timeout(data, 2000);
                 }
-#endif
-#if UM_FEATURE_ENABLED(WEBSERVER)
-                um_sse_publish_event("sensor", data);
 #endif
                 free(data);
             }
@@ -239,7 +290,7 @@ void um_main_event_handler(void *arg, esp_event_base_t base, int32_t id, void *d
 
             if (data)
             {
-                um_sse_publish_event("rf433_scan", data);
+                um_sockets_send_syslog("rf433_scan", data);
             }
             free(data);
         }
@@ -283,9 +334,6 @@ void um_main_connected_handler(void *arg, esp_event_base_t base, int32_t id, voi
             ESP_LOGI(TAG, "Syslog started on %d", socket_port);
         }
 
-#if UM_FEATURE_ENABLED(MQTT)
-        um_mqtt_init(hostname != NULL ? hostname : "umni-unknown");
-#endif
 #if UM_FEATURE_ENABLED(WEBSERVER)
         um_webserver_start();
 #endif
@@ -319,65 +367,11 @@ void um_main_disconnected_handler(void *arg, esp_event_base_t base, int32_t id, 
     if (!has_connection)
     {
         um_sockets_deinit();
-#if UM_FEATURE_ENABLED(MQTT)
-        um_mqtt_deinit();
-        ESP_LOGI(TAG, "Deinit MQTT");
-#endif
 #if UM_FEATURE_ENABLED(WEBSERVER)
         um_webserver_stop();
         ESP_LOGI(TAG, "Stop webserver");
 #endif
     }
-}
-
-void um_main_send_config(um_capability_t cap)
-{
-#if UM_FEATURE_ENABLED(MQTT)
-    char *config_str = NULL;
-    const char *key = um_capabilities_get_name(cap);
-    switch (cap)
-    {
-    case UM_CAP_ADC:
-        config_str = um_adc_config_read();
-        break;
-    case UM_CAP_NTC:
-        config_str = um_ntc_config_read();
-        break;
-    case UM_CAP_INPUTS:
-        config_str = um_dio_config_get_inputs_json();
-        break;
-    case UM_CAP_OUTPUTS:
-        config_str = um_dio_config_get_outputs_json();
-        break;
-    case UM_CAP_ONEWIRE:
-        config_str = um_onewire_config_read();
-        break;
-    case UM_CAP_RF433:
-        config_str = um_rf433_config_read();
-        break;
-    case UM_CAP_OPENTHERM:
-        config_str = um_ot_get_status_json();
-        break;
-    default:
-        break;
-    }
-    if (config_str != NULL)
-    {
-        cJSON *config_obj = cJSON_CreateObject();
-        cJSON *config_json = cJSON_Parse(config_str);
-        if (config_json != NULL)
-        {
-            cJSON_AddStringToObject(config_obj, "key", key);
-            cJSON_AddItemToObject(config_obj, "config", config_json);
-            char *publish_str = cJSON_PrintUnformatted(config_obj);
-            if (publish_str != NULL)
-                um_mqtt_publish(UM_MQTT_TOPIC_CONFIG, publish_str, 0, 0);
-            free(publish_str);
-        }
-        cJSON_Delete(config_obj);
-        free(config_str);
-    }
-#endif
 }
 
 // Чтение сенсоров
@@ -386,32 +380,7 @@ void um_main_device_handler(void *args)
     ESP_LOGI("SENSORS", "Start reading sensors");
     while (true)
     {
-#if UM_FEATURE_ENABLED(MQTT)
-        um_mqtt_register_device(UMNI_DEVICE);
-        vTaskDelay(10000 / portTICK_PERIOD_MS);
-#endif
-#if UM_FEATURE_ENABLED(INPUTS) && UM_FEATURE_ENABLED(MQTT)
-        um_main_send_config(UM_CAP_INPUTS);
-        vTaskDelay(10000 / portTICK_PERIOD_MS);
-#endif
-#if UM_FEATURE_ENABLED(OUTPUTS) && UM_FEATURE_ENABLED(MQTT)
-        um_main_send_config(UM_CAP_OUTPUTS);
-        vTaskDelay(10000 / portTICK_PERIOD_MS);
-#endif
-#if UM_FEATURE_ENABLED(RF433) && UM_FEATURE_ENABLED(MQTT)
-        um_main_send_config(UM_CAP_RF433);
-        vTaskDelay(10000 / portTICK_PERIOD_MS);
-#endif
-#if UM_FEATURE_ENABLED(OPENTHERM) && UM_FEATURE_ENABLED(MQTT)
-        um_main_send_config(UM_CAP_OPENTHERM);
-        vTaskDelay(10000 / portTICK_PERIOD_MS);
-#endif
-
 #if UM_FEATURE_ENABLED(ONEWIRE)
-#if UM_FEATURE_ENABLED(MQTT)
-        um_main_send_config(UM_CAP_ONEWIRE);
-        vTaskDelay(10000 / portTICK_PERIOD_MS);
-#endif
         const um_onewire_state_t *onewire_state = um_onewire_get_state();
         if (onewire_state->initialized)
         {
@@ -502,6 +471,7 @@ void um_main_device_handler(void *args)
                              portMAX_DELAY);
         }
 #endif
+        um_log_known_task_stacks();
         vTaskDelay(60000 / portTICK_PERIOD_MS);
     }
     vTaskDelete(NULL);
@@ -666,4 +636,7 @@ void app_main(void)
         ESP_LOGE(TAG, "Failed to initialize cron: %s", esp_err_to_name(ret_cron));
     }
 #endif
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    um_log_known_task_stacks();
 }

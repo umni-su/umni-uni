@@ -16,14 +16,8 @@
         }                                                                              \
     } while (0)
 
-#if UM_FEATURE_ENABLED(SDCARD)
-#include "um_sd.h"
-#define FILE_PATH_MAX (UM_SD_VFS_PATH_MAX + 255) // CONFIG_FATFS_MAX_LFN not work?
-#else
 #define FILE_PATH_MAX 0
-#endif
 
-#define SCRATCH_BUFSIZE (8192)
 #define CHECK_FILE_EXTENSION(filename, ext) (strcasecmp(&filename[strlen(filename) - strlen(ext)], ext) == 0)
 
 #ifdef __cplusplus

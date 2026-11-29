@@ -207,16 +207,6 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.11.0
-  espressif/mqtt:
-    component_hash: ffdad5659706b4dc14bc63f8eb73ef765efa015bf7e9adf71c813d52a2dc9342
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=5.3'
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 1.0.0
   espressif/ntc_driver:
     component_hash: 5f9ac7ca2065523cf9d6d001820c3c70852cdbf7d40afa8ab5a807e827dfa5e9
     dependencies:
@@ -319,12 +309,6 @@ dependencies:
       path: components\um_helpers
       type: local
     version: 1.0.0
-  um_mqtt:
-    dependencies: []
-    source:
-      path: components\um_mqtt
-      type: local
-    version: 1.0.0
   um_ntc:
     dependencies: []
     source:
@@ -361,22 +345,10 @@ dependencies:
       path: components\um_rf433
       type: local
     version: 1.0.0
-  um_sd:
-    dependencies: []
-    source:
-      path: components\um_sd
-      type: local
-    version: 1.0.0
   um_sockets:
     dependencies: []
     source:
       path: components\um_sockets
-      type: local
-    version: 1.0.0
-  um_sse_server:
-    dependencies: []
-    source:
-      path: components\um_sse_server
       type: local
     version: 1.0.0
   um_storage:
@@ -410,7 +382,6 @@ direct_dependencies:
 - espressif/cjson
 - espressif/ethernet_init
 - espressif/mdns
-- espressif/mqtt
 - espressif/ntc_driver
 - idf
 - sazanof/opentherm
@@ -424,20 +395,17 @@ direct_dependencies:
 - um_ethernet
 - um_events
 - um_helpers
-- um_mqtt
 - um_ntc
 - um_nvs
 - um_onewire
 - um_opencollectors
 - um_opentherm
 - um_rf433
-- um_sd
 - um_sockets
-- um_sse_server
 - um_storage
 - um_store
 - um_trust
 - um_wifi
-manifest_hash: a4620c3d373fb4e2129c9ca5183f94ac2bf280566f17eef401093793a6a23e15
+manifest_hash: c6265a3a2d5066a1a66fdf174963c2ccef329d4c7e261f665d4cb5f3e1fec271
 target: esp32
 version: 3.0.0

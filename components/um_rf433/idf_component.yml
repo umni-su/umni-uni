@@ -5,11 +5,10 @@ dependencies:
     version: "*"
   um_events:
     path: ../um_events
+  um_capabilities:
+    path: ../um_capabilities
   um_storage:
     path: ../um_storage
-    version: "*"
-  um_mqtt:
-    path: ../um_mqtt
     version: "*"
   sazanof/rf433_receiver: 
     require: public

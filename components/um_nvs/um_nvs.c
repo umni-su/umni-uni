@@ -291,11 +291,6 @@ esp_err_t um_nvs_initialize_with_defaults(void)
     if (res != ESP_OK)
         err = res;
 
-    /* MQTT defaults */
-    res = um_nvs_write_u16(UM_NVS_KEY_MQTT_PORT, UM_NVS_DEFAULT_MQTT_PORT);
-    if (res != ESP_OK)
-        err = res;
-
     /* Socket port*/
     res = um_nvs_write_u16(UM_NVS_KEY_SOCKET_PORT, UM_NVS_DEFAULT_SOCKET_PORT);
     if (res != ESP_OK)
@@ -1180,72 +1175,6 @@ esp_err_t um_nvs_get_outputs_data(uint8_t *data)
 esp_err_t um_nvs_set_outputs_data(uint8_t data)
 {
     return um_nvs_write_i8(UM_NVS_KEY_OUTPUTS_DATA, (int8_t)data);
-}
-
-/* MQTT Getters */
-esp_err_t um_nvs_get_mqtt_enabled(bool *enabled)
-{
-    if (enabled == NULL)
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-    int8_t value = 0;
-    esp_err_t err = um_nvs_read_i8(UM_NVS_KEY_MQTT_ENABLED, &value);
-    if (err == ESP_OK)
-    {
-        *enabled = (value == 1);
-    }
-    return err;
-}
-
-esp_err_t um_nvs_get_mqtt_host(char **host)
-{
-    return um_nvs_read_str(UM_NVS_KEY_MQTT_HOST, host);
-}
-
-esp_err_t um_nvs_get_mqtt_port(uint16_t *port)
-{
-    if (port == NULL)
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-    return um_nvs_read_u16(UM_NVS_KEY_MQTT_PORT, port);
-}
-
-esp_err_t um_nvs_get_mqtt_username(char **username)
-{
-    return um_nvs_read_str(UM_NVS_KEY_MQTT_USER, username);
-}
-
-esp_err_t um_nvs_get_mqtt_password(char **password)
-{
-    return um_nvs_read_str(UM_NVS_KEY_MQTT_PWD, password);
-}
-
-/* MQTT Setters */
-esp_err_t um_nvs_set_mqtt_enabled(bool enabled)
-{
-    return um_nvs_write_i8(UM_NVS_KEY_MQTT_ENABLED, enabled ? 1 : 0);
-}
-
-esp_err_t um_nvs_set_mqtt_host(const char *host)
-{
-    return um_nvs_write_str(UM_NVS_KEY_MQTT_HOST, host);
-}
-
-esp_err_t um_nvs_set_mqtt_port(uint16_t port)
-{
-    return um_nvs_write_u16(UM_NVS_KEY_MQTT_PORT, port);
-}
-
-esp_err_t um_nvs_set_mqtt_username(const char *username)
-{
-    return um_nvs_write_str(UM_NVS_KEY_MQTT_USER, username);
-}
-
-esp_err_t um_nvs_set_mqtt_password(const char *password)
-{
-    return um_nvs_write_str(UM_NVS_KEY_MQTT_PWD, password);
 }
 
 /* Webhooks Getters */

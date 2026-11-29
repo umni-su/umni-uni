@@ -16,7 +16,7 @@
 #include "um_helpers.h"
 #include "um_webserver.h"
 #include "um_capabilities.h"
-#include "um_sse_server.h"
+#include "um_sockets.h"
 #include "um_automations.h"
 
 #if UM_FEATURE_ENABLED(CRON)
@@ -77,16 +77,11 @@
 static const char *REST_TAG = "um_webserver";
 static httpd_handle_t server = NULL;
 
-#ifndef UM_SD_VFS_PATH_MAX
-#define UM_SD_VFS_PATH_MAX 15
-#endif
-
 typedef esp_err_t (*um_data_provider_t)(httpd_req_t *req, cJSON **data_out);
 
 typedef struct rest_server_context
 {
-    char base_path[UM_SD_VFS_PATH_MAX + 1];
-    char scratch[SCRATCH_BUFSIZE];
+    char base_path[16];
 } rest_server_context_t;
 
 typedef struct
@@ -163,7 +158,7 @@ static bool check_auth(httpd_req_t *req)
     char token[128] = {0};
     httpd_req_get_hdr_value_str(req, "Authorization", token, sizeof(token));
 
-    // Если в заголовке нет - пробуем из query параметра (для SSE)
+    // Если в заголовке нет - пробуем из query параметра
     if (strlen(token) == 0)
     {
         char query[256] = {0};
@@ -1339,36 +1334,7 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (strcmp(setting->valuestring, "mqtt") == 0)
-    {
-#if UM_FEATURE_ENABLED(MQTT)
-        // {values: {en: bool, host: string, port: int, user: ?string, password: ?string}}
-        cJSON *en = cJSON_GetObjectItem(values, "en");
-        cJSON *host = cJSON_GetObjectItem(values, "host");
-        cJSON *port = cJSON_GetObjectItem(values, "port");
-        cJSON *username = cJSON_GetObjectItem(values, "username");
-        cJSON *password = cJSON_GetObjectItem(values, "password");
-        bool auth = false;
-        if (username && cJSON_IsString(username) && password && cJSON_IsString(password))
-        {
-            auth = true;
-        }
-        if (en && cJSON_IsBool(en))
-        {
-            um_nvs_set_mqtt_enabled(cJSON_IsTrue(en));
-        }
-        um_nvs_set_mqtt_username(auth ? username->valuestring : NULL);
-        um_nvs_set_mqtt_password(auth ? password->valuestring : NULL);
-
-        um_nvs_set_mqtt_host(host && cJSON_IsString(host) ? host->valuestring : "localhost");
-        um_nvs_set_mqtt_port(port && cJSON_IsNumber(port) ? port->valueint : 1883);
-        cJSON *data = cJSON_CreateObject();
-
-        *output = data;
-#endif
-        return ESP_OK;
-    }
-    else if (strcmp(setting->valuestring, "webhook") == 0)
+    if (strcmp(setting->valuestring, "webhook") == 0)
     {
 #if UM_FEATURE_ENABLED(WEBHOOKS)
         cJSON *whk_en = cJSON_GetObjectItem(values, "en");
@@ -2365,10 +2331,10 @@ static esp_err_t um_webserver_ota_update_handler(httpd_req_t *req, const uint8_t
                 cJSON *progress_data = cJSON_CreateObject();
                 cJSON_AddNumberToObject(progress_data, "progress", (uint8_t)progress);
                 char *progress_data_string = cJSON_PrintUnformatted(progress_data);
-                um_sse_publish_event("fw_update", progress_data_string);
+                um_sockets_send_syslog("fw_update", progress_data_string);
                 ESP_LOGI(OTA_TAG, "OTA progress: %d%% (%zu/%zu bytes)",
                          progress, total_received, req->content_len);
-                free(progress_data);
+                cJSON_Delete(progress_data);
                 free(progress_data_string);
             }
         }
@@ -2501,72 +2467,9 @@ static esp_err_t um_webserver_static_handler(httpd_req_t *req)
 {
     ESP_LOGI(REST_TAG, "Statix file query: %s", req->uri);
 
-#if UM_FEATURE_ENABLED(SDCARD)
-    char filepath[FILE_PATH_MAX];
-
-    rest_server_context_t *rest_context = (rest_server_context_t *)req->user_ctx;
-
-    strlcpy(filepath, rest_context->base_path, sizeof(filepath));
-
-    if (req->uri[strlen(req->uri) - 1] == '/')
-    {
-        strlcat(filepath, "/index.html", sizeof(filepath));
-    }
-    else
-    {
-        strlcat(filepath, req->uri, sizeof(filepath));
-        char *token = strtok(filepath, "?");
-        if (token != NULL)
-        {
-            // printf(" %s\n", token);
-        }
-    }
-    int fd = open(filepath, O_RDONLY, 0);
-    if (fd == -1)
-    {
-        ESP_LOGE(REST_TAG, "Failed to open file : %s", filepath);
-        /* Respond with 500 Internal Server Error */
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to read existing file");
-        return ESP_FAIL;
-    }
-
-    set_content_type_from_file(req, filepath);
-
-    char *chunk = rest_context->scratch;
-    ssize_t read_bytes;
-    do
-    {
-        /* Read file in chunks into the scratch buffer */
-        read_bytes = read(fd, chunk, SCRATCH_BUFSIZE);
-        if (read_bytes == -1)
-        {
-            ESP_LOGE(REST_TAG, "Failed to read file : %s", filepath);
-        }
-        else if (read_bytes > 0)
-        {
-            /* Send the buffer contents as HTTP response chunk */
-            if (httpd_resp_send_chunk(req, chunk, read_bytes) != ESP_OK)
-            {
-                close(fd);
-                ESP_LOGE(REST_TAG, "File sending failed!");
-                /* Abort sending file */
-                httpd_resp_sendstr_chunk(req, NULL);
-                /* Respond with 500 Internal Server Error */
-                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to send file");
-                return ESP_FAIL;
-            }
-        }
-    } while (read_bytes > 0);
-    /* Close file after sending complete */
-    close(fd);
-    // ESP_LOGI(REST_TAG, "File sending complete");
-    /* Respond with an empty chunk to signal HTTP response completion */
-    httpd_resp_send_chunk(req, NULL, 0);
-#else
     // Возвращаем тестовую HTML страницу
     httpd_resp_set_type(req, "text/html");
     httpd_resp_sendstr(req, TEST_HTML);
-#endif
 
     return ESP_OK;
 }
@@ -2596,11 +2499,7 @@ esp_err_t um_webserver_start(void)
     // Конфигурация сервера
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
 
-#if UM_FEATURE_ENABLED(SDCARD)
-    char *base_path = CONFIG_UMNI_SD_MOUNT_POINT "/www";
-#else
     char *base_path = "/";
-#endif
 
     REST_CHECK(base_path, "wrong base path", err);
     s_rest_context = calloc(1, sizeof(*s_rest_context));
@@ -2662,8 +2561,6 @@ esp_err_t um_webserver_start(void)
     um_webserver_register_post("/api/trust/peer/rf/scan", um_trust_ws_peer_rf_scan);
 #endif
 
-    um_sse_server_init(server, "/sse/events");
-
     httpd_uri_t ota_uri = {
         .uri = "/api/ota/update",
         .method = HTTP_POST,
@@ -2704,9 +2601,6 @@ err:
  */
 esp_err_t um_webserver_stop(void)
 {
-    // Сначала останавливаем SSE: его таймер ссылается на сервер
-    um_sse_server_deinit();
-
     if (server)
     {
         ESP_LOGI(WEBSERVER_TAG, "Stopping web-server");

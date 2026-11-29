@@ -20,10 +20,8 @@ extern "C"
         // System features
         UM_CAP_ETHERNET,
         UM_CAP_WIFI,
-        UM_CAP_SDCARD,
         UM_CAP_WEBSERVER,
         UM_CAP_WEBHOOKS,
-        UM_CAP_MQTT,
 
         // Communication protocols
         UM_CAP_OPENTHERM,

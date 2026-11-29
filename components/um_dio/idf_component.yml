@@ -12,9 +12,6 @@ dependencies:
   um_storage:
     path: ../um_storage
     version: "*"
-  um_mqtt:
-    path: ../um_mqtt
-    version: "*"
   um_events:
     path: ../um_events
     version: "*"

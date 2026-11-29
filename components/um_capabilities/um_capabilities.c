@@ -38,16 +38,10 @@ esp_err_t um_capabilities_init(void)
 #if UM_FEATURE_ENABLED(WIFI)
     s_enabled_count++;
 #endif
-#if UM_FEATURE_ENABLED(SDCARD)
-    s_enabled_count++;
-#endif
 #if UM_FEATURE_ENABLED(WEBSERVER)
     s_enabled_count++;
 #endif
 #if UM_FEATURE_ENABLED(WEBHOOKS)
-    s_enabled_count++;
-#endif
-#if UM_FEATURE_ENABLED(MQTT)
     s_enabled_count++;
 #endif
 #if UM_FEATURE_ENABLED(OPENTHERM)
@@ -175,14 +169,6 @@ esp_err_t um_capabilities_init(void)
     index++;
 #endif
 
-#if UM_FEATURE_ENABLED(SDCARD)
-    s_enabled_capabilities[index].cap = UM_CAP_SDCARD;
-    s_enabled_capabilities[index].name = "sdcard";
-    s_enabled_capabilities[index].mask = CAP_MASK(UM_CAP_SDCARD);
-    s_enabled_mask |= CAP_MASK(UM_CAP_SDCARD);
-    index++;
-#endif
-
 #if UM_FEATURE_ENABLED(WEBSERVER)
     s_enabled_capabilities[index].cap = UM_CAP_WEBSERVER;
     s_enabled_capabilities[index].name = "webserver";
@@ -196,14 +182,6 @@ esp_err_t um_capabilities_init(void)
     s_enabled_capabilities[index].name = "webhooks";
     s_enabled_capabilities[index].mask = CAP_MASK(UM_CAP_WEBHOOKS);
     s_enabled_mask |= CAP_MASK(UM_CAP_WEBHOOKS);
-    index++;
-#endif
-
-#if UM_FEATURE_ENABLED(MQTT)
-    s_enabled_capabilities[index].cap = UM_CAP_MQTT;
-    s_enabled_capabilities[index].name = "mqtt";
-    s_enabled_capabilities[index].mask = CAP_MASK(UM_CAP_MQTT);
-    s_enabled_mask |= CAP_MASK(UM_CAP_MQTT);
     index++;
 #endif
 
