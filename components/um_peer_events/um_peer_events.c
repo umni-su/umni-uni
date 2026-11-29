@@ -288,7 +288,7 @@ static void handle_datagram(const char *pkt, size_t len, const char *src_ip)
 
     /* Хэш совпал — отправитель подтверждён. Обновляем IP для HTTP-действий,
      * но сохраняем HTTP-порт по умолчанию (0 -> 80). */
-    um_trust_update_ip(id->valuestring, src_ip, 0);
+    um_trust_update_ip_and_save(id->valuestring, src_ip, 0);
 
     um_event_peer_sensor_payload_t payload;
     memset(&payload, 0, sizeof(payload));

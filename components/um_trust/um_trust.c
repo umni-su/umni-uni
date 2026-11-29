@@ -21,7 +21,6 @@
 #include "mbedtls/constant_time.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "freertos/timers.h"
 
 static const char *TAG = "um_trust";
 
@@ -30,9 +29,6 @@ static um_trust_peer_t s_peers[UM_TRUST_MAX_PEERS];
 static int s_peer_count = 0;
 static SemaphoreHandle_t s_lock = NULL;
 static char s_self_id[UM_TRUST_ID_MAX];
-static TimerHandle_t s_refresh_timer = NULL;
-static TimerHandle_t s_save_timer = NULL;
-static volatile bool s_dirty = false;
 
 /* Nonce cache */
 #define NONCE_RING 64
@@ -234,8 +230,6 @@ static esp_err_t spiffs_save_locked(void)
 
     esp_err_t e = um_storage_write_json(UM_TRUST_CONFIG_PATH, json_str);
     free(json_str);
-    if (e == ESP_OK)
-        s_dirty = false;
     return e;
 }
 
@@ -889,7 +883,6 @@ esp_err_t um_trust_add_or_update(const um_trust_peer_t *peer)
         idx = s_peer_count++;
     }
     s_peers[idx] = *peer;
-    s_dirty = true;
     ret = spiffs_save_locked(); /* синхронно сохраняем — операция редкая */
 
 out:
@@ -922,7 +915,6 @@ esp_err_t um_trust_remove(const char *peer_id)
     for (int i = idx; i < s_peer_count - 1; i++)
         s_peers[i] = s_peers[i + 1];
     s_peer_count--;
-    s_dirty = true;
     esp_err_t e = spiffs_save_locked();
 
     xSemaphoreGive(s_lock);
@@ -984,7 +976,6 @@ esp_err_t um_trust_set_perms(const char *peer_id, const char *const *perms, int 
                 perms[i], UM_TRUST_PERM_LEN_MAX);
         s_peers[idx].perms_count++;
     }
-    s_dirty = true;
     esp_err_t e = spiffs_save_locked();
 
     xSemaphoreGive(s_lock);
@@ -1004,8 +995,8 @@ bool um_trust_peer_has(const char *peer_id, const char *cap)
     return false;
 }
 
-/* IP обновляем часто — пишем только в RAM, dirty ставим,
-   на диск сбрасываем периодически таймером */
+/* IP обновляется часто — только в RAM. Персист при реальной смене адреса
+   делает um_trust_update_ip_and_save() из контекста задачи/HTTP-хендлера. */
 esp_err_t um_trust_update_ip(const char *peer_id,
                              const char *ip, uint16_t port)
 {
@@ -1032,7 +1023,6 @@ esp_err_t um_trust_update_ip(const char *peer_id,
     {
         strlcpy(s_peers[idx].last_ip, ip, sizeof(s_peers[idx].last_ip));
         s_peers[idx].last_port = port ? port : 80;
-        s_dirty = true;
     }
     s_peers[idx].last_seen_ms = now_ms();
 
@@ -1040,45 +1030,52 @@ esp_err_t um_trust_update_ip(const char *peer_id,
     return ESP_OK;
 }
 
-/* =====================================================================
-   Background refresh + dirty-save timer
-   ===================================================================== */
-static void refresh_timer_cb(TimerHandle_t t)
+/* Персист только при реальной смене адреса. Вызывается из UDP-листенера
+ * и HTTP-прокси — не из таймеров, чтобы не грузить стек Tmr Svc. */
+esp_err_t um_trust_update_ip_and_save(const char *peer_id,
+                                      const char *ip, uint16_t port)
 {
-    (void)t;
-    for (int i = 0; i < s_peer_count; i++)
-    {
-        char ip[UM_TRUST_IP_LEN] = {0};
-        uint16_t port = 80;
-        if (um_sockets_resolve(s_peers[i].id, ip, sizeof(ip), &port) == ESP_OK)
-        {
-            if (strcmp(ip, s_peers[i].last_ip) != 0)
-            {
-                ESP_LOGI(TAG, "Peer %s: %s -> %s", s_peers[i].id, s_peers[i].last_ip, ip);
-                um_trust_update_ip(s_peers[i].id, ip, port);
-            }
-            else
-            {
-                s_peers[i].last_seen_ms = now_ms();
-            }
-        }
-    }
-}
-
-static void save_timer_cb(TimerHandle_t t)
-{
-    (void)t;
-    if (!s_dirty)
-        return;
+    if (!peer_id || !ip)
+        return ESP_ERR_INVALID_ARG;
     if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE)
-        return;
-    if (s_dirty)
+        return ESP_FAIL;
+
+    int idx = -1;
+    for (int i = 0; i < s_peer_count; i++)
+        if (!strcmp(s_peers[i].id, peer_id))
+        {
+            idx = i;
+            break;
+        }
+
+    if (idx < 0)
     {
-        esp_err_t e = spiffs_save_locked();
-        if (e == ESP_OK)
-            ESP_LOGD(TAG, "trust.json flushed (dirty)");
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NOT_FOUND;
     }
+
+    uint16_t new_port = port ? port : 80;
+    bool changed = strcmp(s_peers[idx].last_ip, ip) != 0 ||
+                   s_peers[idx].last_port != new_port;
+
+    if (!changed)
+    {
+        s_peers[idx].last_seen_ms = now_ms();
+        xSemaphoreGive(s_lock);
+        return ESP_OK;
+    }
+
+    strlcpy(s_peers[idx].last_ip, ip, sizeof(s_peers[idx].last_ip));
+    s_peers[idx].last_port = new_port;
+    s_peers[idx].last_seen_ms = now_ms();
+
+    esp_err_t e = spiffs_save_locked();
+    if (e != ESP_OK)
+        ESP_LOGW(TAG, "Failed to save IP change for %s: %s",
+                 peer_id, esp_err_to_name(e));
+
     xSemaphoreGive(s_lock);
+    return e;
 }
 
 /* =====================================================================
@@ -1107,20 +1104,8 @@ esp_err_t um_trust_init(void)
     /* SPIFFS должен быть уже смонтирован выше (um_storage_init) */
     spiffs_load();
 
-    /* mDNS-refresh раз в 5 минут */
-    s_refresh_timer = xTimerCreate("um_trust_ref",
-                                   pdMS_TO_TICKS(5 * 60 * 1000),
-                                   pdTRUE, NULL, refresh_timer_cb);
-    if (s_refresh_timer)
-        xTimerStart(s_refresh_timer, 0);
-
-    /* dirty-save раз в 30 секунд — на случай обновления last_ip */
-    s_save_timer = xTimerCreate("um_trust_save",
-                                pdMS_TO_TICKS(30 * 1000),
-                                pdTRUE, NULL, save_timer_cb);
-    if (s_save_timer)
-        xTimerStart(s_save_timer, 0);
-
+    /* Фоновых таймеров нет: адреса обновляются из UDP-событий
+       и при принудительном mDNS-резолве через REST. */
     ESP_LOGI(TAG, "Trust init: self=%s, peers=%d", s_self_id, s_peer_count);
     return ESP_OK;
 }
@@ -1236,8 +1221,8 @@ static esp_err_t peer_resolve_addr(const um_trust_peer_t *peer,
     *port = peer->last_port ? peer->last_port : 80;
 
     /* Быстрый путь: свежий кэш. mDNS-опрос занимает до 2 с, поэтому
-     * на каждый state/switch его делать нельзя. Фоновый таймер um_trust
-     * обновляет last_ip/last_seen_ms раз в 5 минут. */
+     * на каждый state/switch его делать нельзя. Кэш обновляется из
+     * входящих UDP-событий пиров и при неудачной первой попытке. */
     if (!force && peer->last_ip[0])
     {
         int64_t age = now_ms() - peer->last_seen_ms;
@@ -1250,7 +1235,7 @@ static esp_err_t peer_resolve_addr(const um_trust_peer_t *peer,
 
     if (um_sockets_resolve(peer->id, ip, ip_len, port) == ESP_OK)
     {
-        um_trust_update_ip(peer->id, ip, *port);
+        um_trust_update_ip_and_save(peer->id, ip, *port);
         return ESP_OK;
     }
 

@@ -70,6 +70,18 @@ extern "C"
     bool um_trust_peer_has(const char *peer_id, const char *cap);
     esp_err_t um_trust_update_ip(const char *peer_id,
                                  const char *ip, uint16_t port);
+
+    /**
+     * @brief Обновить last_ip/last_port и сохранить trust.json,
+     *        только если адрес реально изменился.
+     *
+     * Вызывать из задач с достаточным стеком (UDP-листенер, HTTP-хендлер),
+     * но не из таймеров: внутри есть cJSON + SPIFFS. Пишет только при
+     * реальной смене last_ip/last_port.
+     */
+    esp_err_t um_trust_update_ip_and_save(const char *peer_id,
+                                          const char *ip, uint16_t port);
+
     /* Принудительно сбросить конфиг на диск (например, при shutdown) */
     esp_err_t um_trust_flush(void);
 
