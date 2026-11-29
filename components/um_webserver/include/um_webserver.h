@@ -62,6 +62,8 @@ extern "C"
 
     esp_err_t um_webserver_mark_ota(void);
 
+    bool um_webserver_is_ota_in_progress(void);
+
 #endif // UM_FEATURE_ENABLED(WEBSERVER)
 
 #ifdef __cplusplus

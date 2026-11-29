@@ -1,8 +1,13 @@
 dependencies:
   idf:
     version: '>=5.5.2'
+  espressif/cjson:
+    version: "*"
   um_helpers:
     path: "../um_helpers"
+    version: "*"
+  um_nvs:
+    path: "../um_nvs"
     version: "*"
 description: UMNI sockets component
 license: MIT

@@ -36,9 +36,17 @@ esp_err_t um_sockets_send(const char *data);
 
 /**
  * @brief Универсальный метод отправки данных в формате  Syslog (RFC 5424 / RFC 3164).
+ * Если задан webserver token, отправляет подписанный HMAC-SHA256 envelope.
+ * Если токен пустой, отправляет plain syslog.
  * Сначала шлет на найденные IP, если их нет — делает Broadcast.
  */
 esp_err_t um_sockets_send_syslog(const char *tag, const char *json_data);
+
+/**
+ * @brief Установить/очистить токен для подписи syslog-событий.
+ * Передавайте NULL или пустую строку, чтобы отключить подпись.
+ */
+void um_sockets_set_syslog_token(const char *token);
 
 /**
  * @brief Разрешить device_id в IP/порт через mDNS (_umni_api._tcp).

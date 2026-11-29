@@ -71,11 +71,17 @@
 #include "um_trust.h"
 #endif
 
-#define OTA_BUFFER_SIZE 8192
+#define OTA_BUFFER_SIZE 4096
 #define OTA_MAX_FILE_SIZE (5 * 1024 * 1024)
 
 static const char *REST_TAG = "um_webserver";
 static httpd_handle_t server = NULL;
+static volatile bool s_ota_in_progress = false;
+
+bool um_webserver_is_ota_in_progress(void)
+{
+    return s_ota_in_progress;
+}
 
 typedef esp_err_t (*um_data_provider_t)(httpd_req_t *req, cJSON **data_out);
 
@@ -1756,11 +1762,13 @@ static esp_err_t um_webserver_configuration_handler(httpd_req_t *req, cJSON *inp
         if (cJSON_IsString(token) && strlen(token->valuestring) > 10)
         {
             um_nvs_write_str(UM_NVS_KEY_WEBSERVER_TOKEN, token->valuestring);
-            ESP_LOGI(REST_TAG, "Webserver token %s saved", token->valuestring);
+            um_sockets_set_syslog_token(token->valuestring);
+            ESP_LOGI(REST_TAG, "Webserver token saved");
         }
         else
         {
             um_nvs_delete_key(UM_NVS_KEY_WEBSERVER_TOKEN);
+            um_sockets_set_syslog_token(NULL);
         }
     }
 
@@ -2278,6 +2286,8 @@ static esp_err_t um_webserver_ota_update_handler(httpd_req_t *req, const uint8_t
         mbedtls_md_starts(&md_ctx) == 0)
         md_started = true;
 
+    int last_progress = -1;
+
     // Принимаем данные чанками и записываем в OTA
     while (total_received < req->content_len)
     {
@@ -2322,20 +2332,15 @@ static esp_err_t um_webserver_ota_update_handler(httpd_req_t *req, const uint8_t
 
         total_received += received;
 
-        // Выводим прогресс каждые 10%
+        // Выводим прогресс по окончанию
         if (req->content_len > 0)
         {
             int progress = (total_received * 100) / req->content_len;
-            if (progress % 10 == 0 && progress > 0)
+            if (progress % 100 == 0 && progress > 0 && progress != last_progress)
             {
-                cJSON *progress_data = cJSON_CreateObject();
-                cJSON_AddNumberToObject(progress_data, "progress", (uint8_t)progress);
-                char *progress_data_string = cJSON_PrintUnformatted(progress_data);
-                um_sockets_send_syslog("fw_update", progress_data_string);
+                last_progress = progress;
                 ESP_LOGI(OTA_TAG, "OTA progress: %d%% (%zu/%zu bytes)",
                          progress, total_received, req->content_len);
-                cJSON_Delete(progress_data);
-                free(progress_data_string);
             }
         }
     }
@@ -2457,7 +2462,10 @@ static esp_err_t ota_handler_wrapper(httpd_req_t *req)
     }
 
     // Вызываем OTA обработчик
-    return um_webserver_ota_update_handler(req, expected_hash);
+    s_ota_in_progress = true;
+    esp_err_t ota_err = um_webserver_ota_update_handler(req, expected_hash);
+    s_ota_in_progress = false;
+    return ota_err;
 }
 
 /**

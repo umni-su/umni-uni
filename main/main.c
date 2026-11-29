@@ -174,7 +174,10 @@ static void publisher_task(void *pvParameters)
                 continue;
 
             const char *cap_str = um_capabilities_get_name(item.cap);
+            char *hostname = NULL;
+            um_helpers_get_hostname(&hostname);
 
+            cJSON_AddStringToObject(json_data, "device", hostname ? hostname : "umni-uni-unknown");
             cJSON_AddNumberToObject(json_data, "timestamp", um_helpers_get_real_timestamp_ms());
             cJSON_AddStringToObject(json_data, "capability", item.category);
 
@@ -203,6 +206,7 @@ static void publisher_task(void *pvParameters)
                 free(data);
             }
             cJSON_Delete(json_data);
+            free(hostname);
         }
     }
 }
@@ -270,7 +274,10 @@ void um_main_event_handler(void *arg, esp_event_base_t base, int32_t id, void *d
             cJSON *json_data = cJSON_CreateObject();
 
             const char *cap_str = um_capabilities_get_name(payload->capability);
+            char *hostname = NULL;
+            um_helpers_get_hostname(&hostname);
 
+            cJSON_AddStringToObject(json_data, "device", hostname ? hostname : "umni-uni-unknown");
             cJSON_AddNumberToObject(json_data, "timestamp", um_helpers_get_real_timestamp_ms());
             cJSON_AddStringToObject(json_data, "capability", payload->category);
 
@@ -291,9 +298,12 @@ void um_main_event_handler(void *arg, esp_event_base_t base, int32_t id, void *d
             if (data)
             {
                 um_sockets_send_syslog("rf433_scan", data);
+                free(data);
             }
-            free(data);
+            cJSON_Delete(json_data);
+            free(hostname);
         }
+        break;
     default:
         break;
     }
