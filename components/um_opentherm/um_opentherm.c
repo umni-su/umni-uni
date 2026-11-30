@@ -3,8 +3,10 @@
 #include "freertos/FreeRTOS.h"
 
 #include "base_config.h"
+#include "um_switch_guard.h"
 #include "um_nvs.h"
 #include "um_events.h"
+#include "um_capabilities.h"
 #include "um_opentherm.h"
 #include "cJSON.h"
 
@@ -41,6 +43,10 @@ bool enableCentralHeating2 = false;
 static const char *TAG = "opentherm";
 
 static um_ot_data_t ot_data;
+
+/* Защита от частого включения/отключения CH и DHW (по одному guard на канал) */
+static um_switch_guard_t ot_enable_guard[2];
+static portMUX_TYPE ot_enable_guard_mux = portMUX_INITIALIZER_UNLOCKED;
 
 TaskHandle_t ot_handle = NULL;
 
@@ -674,6 +680,27 @@ void um_ot_set_dhw_setpoint(uint8_t temp)
     ESP_LOGI(TAG, "DHW setpoint requested: %.0f°C", temp);
 }
 
+/**
+ * Публикует изменение уставки CH/DHW как событие датчика, чтобы автоматизации
+ * и peer-устройства могли использовать её в условии if.rules.
+ * Значение: 1 = включено, 0 = выключено.
+ */
+static void um_ot_publish_enable_state(const char *subtype, bool state)
+{
+    um_event_sensor_payload_t payload = {
+        .category = UM_CATEGORY_OPENTHERM,
+        .capability = UM_CAP_OPENTHERM,
+        .serial = subtype,
+        .value = state ? 1.0f : 0.0f,
+        .use_webhooks = false,
+    };
+    esp_err_t err = um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
+                                     &payload, sizeof(payload), 0);
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "Failed to publish OT %s state: %s",
+                 subtype, esp_err_to_name(err));
+}
+
 void um_ot_init()
 {
     um_event_subscribe(UMNI_EVENT_ANY, um_opentherm_event_handler, NULL);
@@ -706,6 +733,10 @@ void um_ot_init()
     ot_data.ch_en = enableCentralHeating;
     ot_data.mod = mod;
     ot_data.hcr = hcr;
+
+    // Стартовое состояние уставок для автоматизаций и peer-устройств
+    um_ot_publish_enable_state("ch", ot_data.ch_en);
+    um_ot_publish_enable_state("dhw", ot_data.dhw_en);
 
     // Создание задачи управления
     xTaskCreatePinnedToCore(
@@ -740,24 +771,56 @@ void um_ot_set_active(bool state)
     ot_data.ready = otEnabled;
 }
 
-void um_ot_set_ch_en(bool state)
+esp_err_t um_ot_set_ch_en(bool state)
 {
     if (ot_data.ch_en == state)
-        return;
+        return ESP_OK;
+
+    portENTER_CRITICAL(&ot_enable_guard_mux);
+    bool allowed = um_switch_guard_allow(&ot_enable_guard[0], CONFIG_UM_CFG_OT_MIN_GAP_MS);
+    portEXIT_CRITICAL(&ot_enable_guard_mux);
+    if (!allowed)
+    {
+        if (um_switch_guard_log_tick(&ot_enable_guard[0]))
+        {
+            ESP_LOGW(TAG, "CH switch rejected: min gap %d ms",
+                     CONFIG_UM_CFG_OT_MIN_GAP_MS);
+        }
+        return ESP_ERR_INVALID_STATE;
+    }
+
     um_nvs_write_i8(UM_NVS_KEY_OT_CH, state ? 1 : 0);
     enableCentralHeating = state;
     ot_data.ch_en = state;
     ESP_LOGI(TAG, "Central heating active: %d", state);
+    um_ot_publish_enable_state("ch", state);
+    return ESP_OK;
 }
 
-void um_ot_set_dhw_en(bool state)
+esp_err_t um_ot_set_dhw_en(bool state)
 {
     if (ot_data.dhw_en == state)
-        return;
+        return ESP_OK;
+
+    portENTER_CRITICAL(&ot_enable_guard_mux);
+    bool allowed = um_switch_guard_allow(&ot_enable_guard[1], CONFIG_UM_CFG_OT_MIN_GAP_MS);
+    portEXIT_CRITICAL(&ot_enable_guard_mux);
+    if (!allowed)
+    {
+        if (um_switch_guard_log_tick(&ot_enable_guard[1]))
+        {
+            ESP_LOGW(TAG, "DHW switch rejected: min gap %d ms",
+                     CONFIG_UM_CFG_OT_MIN_GAP_MS);
+        }
+        return ESP_ERR_INVALID_STATE;
+    }
+
     um_nvs_write_i8(UM_NVS_KEY_OT_DHW, state ? 1 : 0);
     enableHotWater = state;
     ot_data.dhw_en = state;
     ESP_LOGI(TAG, "Hot water active: %d", state);
+    um_ot_publish_enable_state("dhw", state);
+    return ESP_OK;
 }
 
 void um_ot_set_ch2(bool state)

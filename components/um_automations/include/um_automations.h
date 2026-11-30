@@ -60,6 +60,7 @@ extern "C"
     typedef struct
     {
         uint32_t id;
+        bool active; // false — правило загружено, но не обрабатывается
         um_automation_condition_t condition;
         uint8_t then_count;
         um_automation_action_t then_actions[UM_AUTOMATIONS_MAX_ACTIONS];
@@ -103,6 +104,14 @@ extern "C"
      * @param rule_json Новые данные
      */
     esp_err_t um_automations_update_rule(uint32_t id, cJSON *rule_json);
+
+    /**
+     * @brief Включить/выключить правило без перезагрузки (live)
+     * @param id ID правила
+     * @param active true — обрабатывать, false — пропускать
+     * @return ESP_OK, ESP_ERR_NOT_FOUND если правила нет
+     */
+    esp_err_t um_automations_set_rule_active(uint32_t id, bool active);
 
     /**
      * @brief Получить JSON со всеми правилами (для API)

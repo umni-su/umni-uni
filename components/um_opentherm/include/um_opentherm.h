@@ -92,9 +92,9 @@ void um_ot_update_state(bool otch, int otdhw, int ottbsp);
 
 void um_ot_set_active(bool state);
 
-void um_ot_set_ch_en(bool state);
+esp_err_t um_ot_set_ch_en(bool state);
 
-void um_ot_set_dhw_en(bool state);
+esp_err_t um_ot_set_dhw_en(bool state);
 
 void um_ot_reset_error();
 
@@ -104,7 +104,7 @@ void um_ot_set_otc_en(bool state);
 
 void um_ot_set_modulation_level(int level);
 
-void um_ot_set_dhw_en(bool hwa);
+esp_err_t um_ot_set_dhw_en(bool hwa);
 
 void um_ot_set_heat_curve_ratio(int ratio);
 

@@ -77,7 +77,7 @@ static bool cap_is_bool(uint8_t cap)
 {
     return (cap >= UM_CAP_INP1 && cap <= UM_CAP_INP6) ||
            (cap >= UM_CAP_OUT1 && cap <= UM_CAP_OUT8) ||
-           cap == UM_CAP_OC1 || cap == UM_CAP_OC2;
+           cap == UM_CAP_OC1 || cap == UM_CAP_OC2 || cap == UM_CAP_OPENTHERM;
 }
 
 static void cache_set(uint8_t cap, const char *subtype, float value)

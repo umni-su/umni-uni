@@ -255,6 +255,7 @@ static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
 
     cJSON *cap = cJSON_GetObjectItem(json, "capability");
     cJSON *value = cJSON_GetObjectItem(json, "value");
+    cJSON *subtype = cJSON_GetObjectItem(json, "subtype");
     if (!cJSON_IsString(cap) || !cJSON_IsNumber(value))
         return ESP_ERR_INVALID_ARG;
 
@@ -267,6 +268,19 @@ static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
     out->cap = c;
     out->value = value->valuedouble;
 
+    /* Для OpenTherm subtype обязателен: без него события ch и dhw
+     * перезаписывали бы один и тот же терм. */
+    if (c == UM_CAP_OPENTHERM)
+    {
+        const char *ot_subtype = cJSON_IsString(subtype) ? subtype->valuestring : NULL;
+        if (!ot_subtype ||
+            (strcmp(ot_subtype, "ch") != 0 && strcmp(ot_subtype, "dhw") != 0))
+        {
+            ESP_LOGW(TAG, "OpenTherm condition requires subtype 'ch' or 'dhw', skipped");
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
     cJSON *op = cJSON_GetObjectItem(json, "op");
     out->op = cJSON_IsString(op) ? op_from_string(op->valuestring) : UM_AUTO_OP_EQUAL;
 
@@ -274,7 +288,6 @@ static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
     if (cJSON_IsNumber(hyst))
         out->hysteresis = hyst->valuedouble;
 
-    cJSON *subtype = cJSON_GetObjectItem(json, "subtype");
     if (cJSON_IsString(subtype) && subtype->valuestring[0])
     {
         strncpy(out->subtype, subtype->valuestring, sizeof(out->subtype) - 1);
@@ -400,12 +413,20 @@ static esp_err_t parse_rule(cJSON *json, um_automation_rule_t *out)
     if (!cJSON_IsObject(json) || !out)
         return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
+    /* Обратная совместимость: правила без поля active считаются активными */
+    out->active = true;
 
     cJSON *id = cJSON_GetObjectItem(json, "id");
     if (cJSON_IsNumber(id))
         out->id = (uint32_t)id->valueint;
     else
         out->id = 0; // вызывающий присвоит следующий ID
+
+    cJSON *active = cJSON_GetObjectItem(json, "active");
+    if (cJSON_IsBool(active))
+        out->active = cJSON_IsTrue(active);
+    else if (cJSON_IsNumber(active))
+        out->active = (active->valueint != 0);
 
     esp_err_t err = parse_condition(cJSON_GetObjectItem(json, "if"), &out->condition);
     if (err != ESP_OK)
@@ -488,6 +509,7 @@ static cJSON *build_rules_json_locked(void)
         if (!obj)
             continue;
         cJSON_AddNumberToObject(obj, "id", r->id);
+        cJSON_AddBoolToObject(obj, "active", r->active);
         cJSON_AddItemToObject(obj, "if", condition_to_json(&r->condition));
 
         cJSON *then_arr = cJSON_CreateArray();
@@ -581,6 +603,8 @@ static void dispatch_actions_locked(const um_automation_rule_t *rule, bool condi
 {
     if (!s_enabled)
         return;
+    if (!rule || !rule->active)
+        return;
 
     const um_automation_action_t *actions = condition_true ? rule->then_actions : rule->else_actions;
     uint8_t count = condition_true ? rule->then_count : rule->else_count;
@@ -625,6 +649,8 @@ static void recompute_rules_locked(void)
 
     for (uint8_t i = 0; i < s_rule_count; i++)
     {
+        if (!s_rules[i].active)
+            continue;
         const um_automation_condition_t *cond = &s_rules[i].condition;
         bool overall = cond->use_or ? false : true;
 
@@ -661,6 +687,8 @@ static bool update_terms_locked(uint8_t peer_idx, uint32_t cap,
     bool updated = false;
     for (uint8_t i = 0; i < s_rule_count; i++)
     {
+        if (!s_rules[i].active)
+            continue;
         for (int t = 0; t < s_rules[i].condition.term_count; t++)
         {
             um_automation_term_t *term = &s_rules[i].condition.terms[t];
@@ -736,6 +764,8 @@ static void peer_watchdog_task(void *arg)
         int64_t now = now_ms();
         for (uint8_t i = 0; i < s_rule_count; i++)
         {
+            if (!s_rules[i].active)
+                continue;
             for (int t = 0; t < s_rules[i].condition.term_count; t++)
             {
                 um_automation_term_t *term = &s_rules[i].condition.terms[t];
@@ -1086,6 +1116,10 @@ esp_err_t um_automations_update_rule(uint32_t id, cJSON *rule_json)
     esp_err_t err = parse_rule(rule_json, &rule);
     if (err == ESP_OK)
     {
+        /* PUT без поля active не должен случайно включить выключенное правило */
+        cJSON *active = cJSON_GetObjectItem(rule_json, "active");
+        if (!cJSON_IsBool(active) && !cJSON_IsNumber(active))
+            rule.active = s_rules[target].active;
         rule.id = id;
         s_rules[target] = rule;
         clear_rule_state((uint8_t)target);
@@ -1094,6 +1128,37 @@ esp_err_t um_automations_update_rule(uint32_t id, cJSON *rule_json)
 
     if (err != ESP_OK)
         return err;
+    return um_automations_save();
+}
+
+esp_err_t um_automations_set_rule_active(uint32_t id, bool active)
+{
+    if (!s_lock)
+        return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
+    int8_t target = -1;
+    for (uint8_t i = 0; i < s_rule_count; i++)
+    {
+        if (s_rules[i].id == id)
+        {
+            target = (int8_t)i;
+            break;
+        }
+    }
+    if (target < 0)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    s_rules[target].active = active;
+    /* При смене активности старое состояние условия больше недействительно */
+    clear_rule_state((uint8_t)target);
+    xSemaphoreGive(s_lock);
+
+    ESP_LOGI(TAG, "Rule %u %s", id, active ? "activated" : "deactivated");
     return um_automations_save();
 }
 

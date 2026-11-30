@@ -40,7 +40,7 @@ static struct {
     .trigger_count = 0,
     .last_isr_time = 0,
     .last_state = false,
-    .debounce_time_ms = 50     // 50ms по умолчанию
+    .debounce_time_ms = CONFIG_UM_CFG_ALARM_DEBOUNCE_MS // по умолчанию из Kconfig
 };
 
 // Event structure for task queue

@@ -3,6 +3,8 @@
  * @brief Simple open-collector outputs implementation
  */
 #include "base_config.h"
+#include "freertos/FreeRTOS.h"
+#include "um_switch_guard.h"
 #include "um_opencollectors.h"
 #include "um_opencollectors_config.h"
 #include "driver/gpio.h"
@@ -25,6 +27,10 @@ typedef struct
 } oc_channel_t;
 
 static oc_channel_t channels[2] = {0};
+
+/* Защита от частых переключений открытых коллекторов */
+static um_switch_guard_t oc_guard[2];
+static portMUX_TYPE oc_guard_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // Convert state to GPIO level (ON = LOW, OFF = HIGH for NPN transistor)
 static inline int state_to_level(um_oc_state_t state)
@@ -182,6 +188,19 @@ esp_err_t um_opencollectors_set(um_oc_channel_t channel, um_oc_state_t state)
         {
             return ESP_OK;
         }
+        portENTER_CRITICAL(&oc_guard_mux);
+        bool allowed = um_switch_guard_allow(&oc_guard[UM_OC_CHANNEL_1],
+                                             CONFIG_UM_CFG_SWITCH_MIN_GAP_MS);
+        portEXIT_CRITICAL(&oc_guard_mux);
+        if (!allowed)
+        {
+            if (um_switch_guard_log_tick(&oc_guard[UM_OC_CHANNEL_1]))
+            {
+                ESP_LOGW(TAG, "OC1 switch rejected: min gap %d ms",
+                         CONFIG_UM_CFG_SWITCH_MIN_GAP_MS);
+            }
+            return ESP_ERR_INVALID_STATE;
+        }
         channels[UM_OC_CHANNEL_1].state = state;
         gpio_set_level(channels[UM_OC_CHANNEL_1].gpio_num, state_to_level(state));
         ESP_LOGI(TAG, "OC1 set to %s", state == UM_OC_STATE_ON ? "ON" : "OFF");
@@ -212,6 +231,19 @@ esp_err_t um_opencollectors_set(um_oc_channel_t channel, um_oc_state_t state)
         if (channels[UM_OC_CHANNEL_2].state == state)
         {
             return ESP_OK;
+        }
+        portENTER_CRITICAL(&oc_guard_mux);
+        bool allowed = um_switch_guard_allow(&oc_guard[UM_OC_CHANNEL_2],
+                                             CONFIG_UM_CFG_SWITCH_MIN_GAP_MS);
+        portEXIT_CRITICAL(&oc_guard_mux);
+        if (!allowed)
+        {
+            if (um_switch_guard_log_tick(&oc_guard[UM_OC_CHANNEL_2]))
+            {
+                ESP_LOGW(TAG, "OC2 switch rejected: min gap %d ms",
+                         CONFIG_UM_CFG_SWITCH_MIN_GAP_MS);
+            }
+            return ESP_ERR_INVALID_STATE;
         }
         channels[UM_OC_CHANNEL_2].state = state;
         gpio_set_level(channels[UM_OC_CHANNEL_2].gpio_num, state_to_level(state));

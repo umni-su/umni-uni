@@ -19,6 +19,7 @@
 #include "i2cdev.h"
 #include "um_events.h"
 #include "um_capabilities.h"
+#include "um_switch_guard.h"
 
 static const char *TAG = "um_dio";
 
@@ -33,6 +34,13 @@ static uint8_t input_data = 0xFF;  // Current input states
 /* Interrupt handling */
 static TaskHandle_t input_task_handle = NULL;
 static QueueHandle_t input_queue = NULL;
+
+/* Защита от частых переключений выходов (по одному guard на канал) */
+static um_switch_guard_t output_guard[8];
+static portMUX_TYPE output_guard_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Не пускаем в очередь новое прерывание, пока предыдущее не обработано */
+static volatile bool input_pending = false;
 
 bool config_mode = false;
 
@@ -69,13 +77,19 @@ const uint8_t output_index_map[] = {
 /* IRAM interrupt handler */
 static void IRAM_ATTR pcf8574_interrupt_handler(void *arg)
 {
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    uint8_t dummy = 0;
-
-    /* Send notification to task */
-    if (input_queue != NULL)
+    if (input_queue == NULL || input_pending)
     {
-        xQueueSendFromISR(input_queue, &dummy, &xHigherPriorityTaskWoken);
+        return;
+    }
+
+    uint8_t dummy = 0;
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
+    input_pending = true;
+    /* Send notification to task */
+    if (xQueueSendFromISR(input_queue, &dummy, &xHigherPriorityTaskWoken) != pdTRUE)
+    {
+        input_pending = false;
     }
 
     if (xHigherPriorityTaskWoken)
@@ -89,20 +103,38 @@ static void input_monitor_task(void *arg)
 {
     uint8_t dummy;
     uint8_t new_state;
+    uint8_t candidate_state = 0xFF; // 0xFF — кандидат ещё не выбран
+    TickType_t candidate_since_tick = 0;
+    const int debounce_ms = CONFIG_UM_CFG_INPUT_DEBOUNCE_MS;
+    const TickType_t debounce_ticks = pdMS_TO_TICKS(debounce_ms);
+    const TickType_t wait_ticks = (debounce_ms > 0) ? pdMS_TO_TICKS(debounce_ms)
+                                                    : portMAX_DELAY;
 
     while (1)
     {
-        /* Wait for interrupt notification */
-        if (xQueueReceive(input_queue, &dummy, portMAX_DELAY))
-        {
-            /* Read current input states */
-            if (pcf8574_port_read(&pcf8574_input_dev, &new_state) == ESP_OK)
-            {
-                esp_err_t r = pcf8574_port_read(&pcf8574_input_dev, &new_state);
+        /* Ждём прерывание или таймаут, чтобы проверить стабильность входа */
+        (void)xQueueReceive(input_queue, &dummy, wait_ticks);
+        input_pending = false;
 
-                if (r == ESP_OK && new_state != input_data)
-                /* Check for changes */
-                // if (new_state != input_data)
+        /* Read current input states */
+        if (pcf8574_port_read(&pcf8574_input_dev, &new_state) == ESP_OK)
+        {
+            TickType_t now_tick = xTaskGetTickCount();
+
+            if (new_state == input_data)
+            {
+                candidate_state = 0xFF;
+            }
+            else
+            {
+                /* Публикуем только состояние, стабильное не менее debounce-интервала */
+                if (new_state != candidate_state)
+                {
+                    candidate_state = new_state;
+                    candidate_since_tick = now_tick;
+                }
+                else if (debounce_ms == 0 ||
+                         (now_tick - candidate_since_tick) >= debounce_ticks)
                 {
                     uint8_t changed = input_data ^ new_state;
                     /* Log changes for each input */
@@ -173,8 +205,13 @@ static void input_monitor_task(void *arg)
 
                     /* Update stored state */
                     input_data = new_state;
+                    candidate_state = 0xFF;
                 }
             }
+        }
+        else
+        {
+            candidate_state = 0xFF; // ошибка чтения — сбрасываем кандидата
         }
     }
 }
@@ -574,16 +611,31 @@ esp_err_t um_dio_set_output(um_do_port_index_t output_idx, um_do_level_t level)
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    // uint8_t bit_pos = get_output_bit_position(output_idx);
+    uint8_t output_bit = (uint8_t)(1U << get_output_index(output_idx));
+    uint8_t target_data = (level == DO_LOW) ? (uint8_t)(output_data | output_bit)
+                                            : (uint8_t)(output_data & ~output_bit);
 
-    if (level == DO_LOW)
+    /* Тот же уровень: не делаем I2C-запись, NVS и событие */
+    if (target_data == output_data)
     {
-        output_data = output_data | (1 << get_output_index(output_idx));
+        return ESP_OK;
     }
-    else
+
+    portENTER_CRITICAL(&output_guard_mux);
+    bool allowed = um_switch_guard_allow(&output_guard[output_idx],
+                                         CONFIG_UM_CFG_SWITCH_MIN_GAP_MS);
+    portEXIT_CRITICAL(&output_guard_mux);
+    if (!allowed)
     {
-        output_data = output_data & ~(1 << get_output_index(output_idx));
+        if (um_switch_guard_log_tick(&output_guard[output_idx]))
+        {
+            ESP_LOGW(TAG, "Output %d switch rejected: min gap %d ms",
+                     output_idx, CONFIG_UM_CFG_SWITCH_MIN_GAP_MS);
+        }
+        return ESP_ERR_INVALID_STATE;
     }
+
+    output_data = target_data;
 
     /* Write to PCF8574 */
     esp_err_t res = pcf8574_port_write(&pcf8574_output_dev, output_data);

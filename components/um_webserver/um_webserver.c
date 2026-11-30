@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include <sys/param.h>
@@ -1075,6 +1076,13 @@ static esp_err_t um_webserver_validate_automation_rule(cJSON *input)
         return ESP_ERR_INVALID_ARG;
     }
 
+    cJSON *active = cJSON_GetObjectItem(input, "active");
+    if (active && !cJSON_IsBool(active) && !cJSON_IsNumber(active))
+    {
+        ESP_LOGW(REST_TAG, "Automation 'active' must be a boolean");
+        return ESP_ERR_INVALID_ARG;
+    }
+
     cJSON *type = cJSON_GetObjectItem(if_obj, "type");
     cJSON *rules = cJSON_GetObjectItem(if_obj, "rules");
 
@@ -1189,6 +1197,48 @@ static esp_err_t um_webserver_put_automations(httpd_req_t *req, cJSON *input, cJ
     }
 #else
     *output = cJSON_CreateObject();
+    cJSON_AddStringToObject(*output, "error", "Automations feature disabled");
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+/**
+ * @brief POST /api/automations/{id}/active - live активация/деактивация правила
+ *
+ * Тело: {"active": true|false}
+ */
+static esp_err_t um_webserver_post_automations_active(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+#if UM_FEATURE_ENABLED(AUTOMATIONS)
+    unsigned rule_id = 0;
+    if (sscanf(req->uri, "/api/automations/%u/active", &rule_id) != 1 || rule_id == 0)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    cJSON *active = cJSON_GetObjectItem(input, "active");
+    if (!cJSON_IsBool(active))
+    {
+        ESP_LOGW(REST_TAG, "Automation active flag must be a boolean");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    bool enable = cJSON_IsTrue(active);
+    esp_err_t err = um_automations_set_rule_active(rule_id, enable);
+    if (err != ESP_OK)
+        return err;
+
+    *output = cJSON_CreateObject();
+    if (!*output)
+        return ESP_ERR_NO_MEM;
+    cJSON_AddBoolToObject(*output, "active", enable);
+    cJSON_AddStringToObject(*output, "message",
+                            enable ? "Rule activated" : "Rule deactivated");
+    return ESP_OK;
+#else
+    *output = cJSON_CreateObject();
+    if (!*output)
+        return ESP_ERR_NO_MEM;
     cJSON_AddStringToObject(*output, "error", "Automations feature disabled");
     return ESP_ERR_NOT_SUPPORTED;
 #endif
@@ -1487,6 +1537,7 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
     else if (strcmp(setting->valuestring, "opentherm") == 0)
     {
 #if UM_FEATURE_ENABLED(OPENTHERM)
+        esp_err_t ot_ret = ESP_OK;
         cJSON *ot_en = cJSON_GetObjectItem(values, "en");
 
         cJSON *ot_ch_en = cJSON_GetObjectItem(values, "ch_en");
@@ -1512,8 +1563,11 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
         }
         if (cJSON_IsBool(ot_ch_en))
         {
-            um_ot_set_ch_en(cJSON_IsTrue(ot_ch_en));
-            // um_nvs_set_ot_ch_enabled(cJSON_IsTrue(ot_ch_en));
+            esp_err_t ret = um_ot_set_ch_en(cJSON_IsTrue(ot_ch_en));
+            if (ret != ESP_OK)
+            {
+                ot_ret = ret;
+            }
         }
         if (cJSON_IsNumber(ot_ch_sp))
         {
@@ -1522,8 +1576,11 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
         }
         if (cJSON_IsBool(ot_dhw_en))
         {
-            um_ot_set_dhw_en(cJSON_IsTrue(ot_dhw_en));
-            // um_nvs_set_ot_dhw_enabled(cJSON_IsTrue(ot_dhw_en));
+            esp_err_t ret = um_ot_set_dhw_en(cJSON_IsTrue(ot_dhw_en));
+            if (ret != ESP_OK)
+            {
+                ot_ret = ret;
+            }
         }
         if (cJSON_IsNumber(ot_dhw_sp))
         {
@@ -1551,6 +1608,10 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
             // um_nvs_set_ot_outdoor_temp_comp(cJSON_IsTrue(ot_otc_en));
         }
 
+        if (ot_ret != ESP_OK)
+        {
+            return ot_ret;
+        }
 #endif
     }
     else if (strcmp(setting->valuestring, "automations") == 0)
@@ -2553,6 +2614,7 @@ esp_err_t um_webserver_start(void)
 
     um_webserver_register_get("/api/automations", um_webserver_get_automations);
     um_webserver_register_post("/api/automations", um_webserver_post_automations);
+    um_webserver_register_post("/api/automations/*", um_webserver_post_automations_active);
     um_webserver_register_put("/api/automations/*", um_webserver_put_automations);
     um_webserver_register_delete("/api/automations/*", um_webserver_delete_automations);
 
