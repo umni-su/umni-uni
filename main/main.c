@@ -608,8 +608,6 @@ void app_main(void)
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "Application startup complete!");
 
-    xTaskCreatePinnedToCore(um_main_device_handler, "um_main_device_handler", 4096, NULL, 3, &um_sensors_task_handle, 1);
-
 #if UM_FEATURE_ENABLED(OPENTHERM)
     um_ot_init();
     //   ESP_LOGI(TAG, "Starting OpenTherm");
@@ -636,6 +634,10 @@ void app_main(void)
     //     vTaskDelay(pdMS_TO_TICKS(1000));
     // }
 #endif
+
+    /* Датчики стартуют после OpenTherm: первое событие onewire должно
+     * вычисляться против уже восстановленного из NVS ch_en. */
+    xTaskCreatePinnedToCore(um_main_device_handler, "um_main_device_handler", 4096, NULL, 3, &um_sensors_task_handle, 1);
 
 #if UM_FEATURE_ENABLED(CRON)
     // Планировщик стартует после готовности всех исполнительных устройств;

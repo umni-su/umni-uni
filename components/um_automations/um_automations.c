@@ -29,6 +29,8 @@ static const char *TAG = "um_automations";
 #define PEER_INVALID 0xFF
 
 #define PEER_STALE_AFTER_MS 90000
+/* Локальные датчики публикуются раз в 60 с; 3 мин — запас на сбои чтения. */
+#define LOCAL_SENSOR_STALE_AFTER_MS 180000
 #define PEER_WATCHDOG_TICK_MS 10000
 #define PEER_ACTION_QUEUE_SIZE 16
 #define PEER_ACTION_STACK 4096
@@ -48,6 +50,8 @@ static bool s_term_state[UM_AUTOMATIONS_MAX_RULES][UM_AUTOMATIONS_MAX_TERMS];
 static float s_term_value[UM_AUTOMATIONS_MAX_RULES][UM_AUTOMATIONS_MAX_TERMS];
 static int64_t s_term_ts_ms[UM_AUTOMATIONS_MAX_RULES][UM_AUTOMATIONS_MAX_TERMS];
 static bool s_rule_state[UM_AUTOMATIONS_MAX_RULES];
+/* false — правило ещё ни разу не вычислялось на достоверных данных */
+static bool s_rule_state_init[UM_AUTOMATIONS_MAX_RULES];
 
 static SemaphoreHandle_t s_lock = NULL;
 static QueueHandle_t s_peer_action_q = NULL;
@@ -123,6 +127,7 @@ static void clear_rule_state(uint8_t idx)
     if (idx >= UM_AUTOMATIONS_MAX_RULES)
         return;
     s_rule_state[idx] = false;
+    s_rule_state_init[idx] = false;
     for (int t = 0; t < UM_AUTOMATIONS_MAX_TERMS; t++)
     {
         s_term_valid[idx][t] = false;
@@ -242,6 +247,8 @@ static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
     if (!cJSON_IsObject(json) || !out)
         return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
+    out->min_value = NAN;
+    out->max_value = NAN;
 
     cJSON *peer = cJSON_GetObjectItem(json, "peer");
     if (peer && cJSON_IsString(peer) && peer->valuestring[0])
@@ -287,6 +294,20 @@ static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
     cJSON *hyst = cJSON_GetObjectItem(json, "hysteresis");
     if (cJSON_IsNumber(hyst))
         out->hysteresis = hyst->valuedouble;
+
+    /* Старые правила без min/max остаются полностью совместимыми. */
+    cJSON *minv = cJSON_GetObjectItem(json, "min");
+    cJSON *maxv = cJSON_GetObjectItem(json, "max");
+    double parsed_min = cJSON_IsNumber(minv) ? minv->valuedouble : NAN;
+    double parsed_max = cJSON_IsNumber(maxv) ? maxv->valuedouble : NAN;
+    if (!isnan(parsed_min) && !isnan(parsed_max) && parsed_min > parsed_max)
+    {
+        ESP_LOGW(TAG, "Condition min > max, range ignored: %s", cap->valuestring);
+        parsed_min = NAN;
+        parsed_max = NAN;
+    }
+    out->min_value = parsed_min;
+    out->max_value = parsed_max;
 
     if (cJSON_IsString(subtype) && subtype->valuestring[0])
     {
@@ -473,6 +494,11 @@ static cJSON *condition_to_json(const um_automation_condition_t *c)
         cJSON_AddNumberToObject(item, "value", t->value);
         if (t->hysteresis > 0.0f)
             cJSON_AddNumberToObject(item, "hysteresis", t->hysteresis);
+        /* Не выставляем поля, которых не было в исходном правиле. */
+        if (!isnan(t->min_value))
+            cJSON_AddNumberToObject(item, "min", t->min_value);
+        if (!isnan(t->max_value))
+            cJSON_AddNumberToObject(item, "max", t->max_value);
         cJSON_AddItemToArray(arr, item);
     }
     return obj;
@@ -531,47 +557,72 @@ static cJSON *build_rules_json_locked(void)
 /* Выполнение                                                          */
 /* ------------------------------------------------------------------ */
 
-static void execute_local_action(uint32_t cap, const char *subtype, uint8_t action)
+static esp_err_t execute_local_action(uint32_t cap, const char *subtype, uint8_t action)
 {
     if (cap >= UM_CAP_OUT1 && cap <= UM_CAP_OUT8)
     {
         uint8_t idx = (uint8_t)(cap - UM_CAP_OUT1);
-        um_dio_set_output((um_do_port_index_t)idx, action ? DO_HIGH : DO_LOW);
-        ESP_LOGI(TAG, "Set output %d to %d", idx + 1, action);
-        return;
+        esp_err_t err = um_dio_set_output((um_do_port_index_t)idx, action ? DO_HIGH : DO_LOW);
+        if (err == ESP_OK)
+            ESP_LOGI(TAG, "Set output %d to %d", idx + 1, action);
+        else
+            ESP_LOGW(TAG, "Set output %d to %d failed: %s",
+                     idx + 1, action, esp_err_to_name(err));
+        return err;
     }
 #if UM_FEATURE_ENABLED(OC1)
     if (cap == UM_CAP_OC1)
     {
-        um_opencollectors_set(UM_OC_CHANNEL_1, action ? UM_OC_STATE_ON : UM_OC_STATE_OFF);
-        ESP_LOGI(TAG, "Set OC1 to %d", action);
-        return;
+        esp_err_t err = um_opencollectors_set(UM_OC_CHANNEL_1, action ? UM_OC_STATE_ON : UM_OC_STATE_OFF);
+        if (err == ESP_OK)
+            ESP_LOGI(TAG, "Set OC1 to %d", action);
+        else
+            ESP_LOGW(TAG, "Set OC1 to %d failed: %s", action, esp_err_to_name(err));
+        return err;
     }
 #endif
 #if UM_FEATURE_ENABLED(OC2)
     if (cap == UM_CAP_OC2)
     {
-        um_opencollectors_set(UM_OC_CHANNEL_2, action ? UM_OC_STATE_ON : UM_OC_STATE_OFF);
-        ESP_LOGI(TAG, "Set OC2 to %d", action);
-        return;
+        esp_err_t err = um_opencollectors_set(UM_OC_CHANNEL_2, action ? UM_OC_STATE_ON : UM_OC_STATE_OFF);
+        if (err == ESP_OK)
+            ESP_LOGI(TAG, "Set OC2 to %d", action);
+        else
+            ESP_LOGW(TAG, "Set OC2 to %d failed: %s", action, esp_err_to_name(err));
+        return err;
     }
 #endif
     if (cap == UM_CAP_OPENTHERM)
     {
+        /* До um_ot_init() ot_data ещё не загружен из NVS: early-return в
+         * um_ot_set_ch_en() выглядел бы как успех, но состояние не применилось. */
+        if (!um_ot_is_initialized())
+        {
+            ESP_LOGW(TAG, "Set OpenTherm %s skipped: not initialized",
+                     subtype ? subtype : "NULL");
+            return ESP_ERR_INVALID_STATE;
+        }
+
+        esp_err_t err;
         if (subtype && strcmp(subtype, "ch") == 0)
-            um_ot_set_ch_en(action != 0);
+            err = um_ot_set_ch_en(action != 0);
         else if (subtype && strcmp(subtype, "dhw") == 0)
-            um_ot_set_dhw_en(action != 0);
+            err = um_ot_set_dhw_en(action != 0);
         else
         {
             ESP_LOGW(TAG, "Unknown OpenTherm subtype: %s", subtype ? subtype : "NULL");
-            return;
+            return ESP_ERR_INVALID_ARG;
         }
-        ESP_LOGI(TAG, "Set OpenTherm %s to %d", subtype, action);
-        return;
+        if (err == ESP_OK)
+            ESP_LOGI(TAG, "Set OpenTherm %s to %d", subtype, action);
+        else
+            ESP_LOGW(TAG, "Set OpenTherm %s to %d failed: %s",
+                     subtype, action, esp_err_to_name(err));
+        return err;
     }
     // rf433 как action будет добавлен отдельно
     ESP_LOGW(TAG, "Unsupported local action capability: %s", safe_cap_name(cap));
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
 /** Задел под будущий push/syslog. Пока публикуем событие и пишем лог. */
@@ -599,27 +650,37 @@ static void report_peer_unavailable(const char *peer_id, uint32_t cap,
     um_event_publish(UMNI_EVENT_PEER_UNAVAILABLE, &payload, sizeof(payload), 0);
 }
 
-static void dispatch_actions_locked(const um_automation_rule_t *rule, bool condition_true)
+/* true — все действия удалось применить (или они уже были в нужном состоянии). */
+static bool dispatch_actions_locked(const um_automation_rule_t *rule, bool condition_true)
 {
     if (!s_enabled)
-        return;
+        return false;
     if (!rule || !rule->active)
-        return;
+        return true;
 
     const um_automation_action_t *actions = condition_true ? rule->then_actions : rule->else_actions;
     uint8_t count = condition_true ? rule->then_count : rule->else_count;
+    bool ok = true;
 
     for (int i = 0; i < count; i++)
     {
         const um_automation_action_t *act = &actions[i];
         if (act->peer_idx == PEER_LOCAL)
         {
-            execute_local_action(act->cap, act->subtype[0] ? act->subtype : NULL, act->action);
+            if (execute_local_action(act->cap,
+                                     act->subtype[0] ? act->subtype : NULL,
+                                     act->action) != ESP_OK)
+            {
+                ok = false;
+            }
             continue;
         }
 
         if (!s_peer_action_q)
+        {
+            ok = false;
             continue;
+        }
         peer_action_t item = {
             .peer_idx = act->peer_idx,
             .cap = act->cap,
@@ -627,14 +688,79 @@ static void dispatch_actions_locked(const um_automation_rule_t *rule, bool condi
         };
         strncpy(item.subtype, act->subtype, sizeof(item.subtype) - 1);
         if (xQueueSend(s_peer_action_q, &item, 0) != pdTRUE)
+        {
             ESP_LOGW(TAG, "Peer action queue is full, dropped action for %s",
                      peer_id_by_idx(act->peer_idx));
+            ok = false;
+        }
     }
+    return ok;
+}
+
+/* Периодические локальные датчики: их молчание означает потерю данных.
+ * OpenTherm и состояния выходов публикуются только по изменению — к ним
+ * таймаут применять нельзя, иначе правило выключит насосы просто потому,
+ * что котел долго не менял уставку. */
+static bool cap_is_periodic_sensor(uint32_t cap)
+{
+#if UM_FEATURE_ENABLED(ONEWIRE)
+    if (cap == UM_CAP_ONEWIRE)
+        return true;
+#endif
+#if UM_FEATURE_ENABLED(NTC1) || UM_FEATURE_ENABLED(NTC2)
+    if (cap == UM_CAP_NTC1 || cap == UM_CAP_NTC2)
+        return true;
+#endif
+#if UM_FEATURE_ENABLED(AI1) || UM_FEATURE_ENABLED(AI2)
+    if (cap == UM_CAP_AI1 || cap == UM_CAP_AI2)
+        return true;
+#endif
+    return false;
+}
+
+static bool term_value_in_range(const um_automation_term_t *term, float value)
+{
+    if (!isnan(term->min_value) && value < term->min_value)
+        return false;
+    if (!isnan(term->max_value) && value > term->max_value)
+        return false;
+    return true;
+}
+
+static bool term_is_stale(uint8_t rule_idx, uint8_t term_idx, int64_t now)
+{
+    const um_automation_term_t *term = &s_rules[rule_idx].condition.terms[term_idx];
+    if (!s_term_valid[rule_idx][term_idx])
+        return false;
+
+    uint32_t timeout;
+    if (term->peer_idx == PEER_LOCAL)
+    {
+        if (!cap_is_periodic_sensor(term->cap))
+            return false;
+        timeout = LOCAL_SENSOR_STALE_AFTER_MS;
+    }
+    else
+    {
+        timeout = PEER_STALE_AFTER_MS;
+    }
+    return now - s_term_ts_ms[rule_idx][term_idx] > timeout;
 }
 
 static void update_term_locked(uint8_t rule_idx, uint8_t term_idx, float value)
 {
     um_automation_term_t *term = &s_rules[rule_idx].condition.terms[term_idx];
+
+    /* Значение вне заданных границ считается недостоверным: не обновляем
+     * термин, чтобы его timestamp продолжал стареть и eventual-но вызвал
+     * тот же fail-safe, что и отсутствие событий. */
+    if (!term_value_in_range(term, value))
+    {
+        ESP_LOGW(TAG, "Rule %u term %d value %.2f outside allowed range, ignored",
+                 s_rules[rule_idx].id, term_idx, value);
+        return;
+    }
+
     bool prev = s_term_state[rule_idx][term_idx];
     s_term_value[rule_idx][term_idx] = value;
     s_term_ts_ms[rule_idx][term_idx] = now_ms();
@@ -653,17 +779,19 @@ static void recompute_rules_locked(void)
             continue;
         const um_automation_condition_t *cond = &s_rules[i].condition;
         bool overall = cond->use_or ? false : true;
+        bool any_valid = false;
 
         for (int t = 0; t < cond->term_count; t++)
         {
-            bool was_valid = s_term_valid[i][t];
-            if (was_valid && s_rules[i].condition.terms[t].peer_idx != PEER_LOCAL &&
-                now - s_term_ts_ms[i][t] > PEER_STALE_AFTER_MS)
+            if (term_is_stale(i, t, now))
             {
                 s_term_valid[i][t] = false;
                 s_term_state[i][t] = false;
                 ESP_LOGW(TAG, "Rule %u term %d is stale, treating as false", s_rules[i].id, t);
             }
+
+            if (s_term_valid[i][t])
+                any_valid = true;
 
             bool term_state = s_term_valid[i][t] ? s_term_state[i][t] : false;
             if (cond->use_or)
@@ -672,11 +800,22 @@ static void recompute_rules_locked(void)
                 overall = overall && term_state;
         }
 
-        if (overall != s_rule_state[i])
+        /*
+         * Первое вычисление после старта/пересохранения/активации должно
+         * применить текущее состояние условия, даже если оно совпадает с
+         * начальным false. Иначе после OTA тёплый onewire не выключил бы
+         * котел: перехода false->false просто не было.
+         */
+        bool first_eval = !s_rule_state_init[i] && any_valid;
+        if (first_eval || overall != s_rule_state[i])
         {
             s_rule_state[i] = overall;
-            ESP_LOGI(TAG, "Rule %u -> %s", s_rules[i].id, overall ? "then" : "else");
-            dispatch_actions_locked(&s_rules[i], overall);
+            ESP_LOGI(TAG, "Rule %u -> %s%s", s_rules[i].id,
+                     overall ? "then" : "else", first_eval ? " (initial)" : "");
+            if (dispatch_actions_locked(&s_rules[i], overall))
+                s_rule_state_init[i] = true;
+            else
+                ESP_LOGI(TAG, "Rule %u action not applied, retry on next event", s_rules[i].id);
         }
     }
 }
@@ -737,9 +876,8 @@ static void peer_action_task(void *arg)
     }
 }
 
-/* Peer-датчики теперь приходят по подписанному UDP (um_peer_events) через
- * UMNI_EVENT_PEER_SENSOR_CHANGED. Здесь остаётся только локальный watchdog:
- * если от peer долго нет событий, условия помечаются как невалидные (false). */
+/* Watchdog для peer и периодических локальных датчиков: если событий долго
+ * нет, термин помечается невалидным (false) и правило пересчитывается. */
 static void peer_watchdog_task(void *arg)
 {
     (void)arg;
@@ -755,7 +893,7 @@ static void peer_watchdog_task(void *arg)
         char stale_peer[UM_AUTOMATIONS_PEER_ID_MAX] = {0};
         uint32_t stale_cap = 0;
         char stale_subtype[32] = {0};
-        bool have_stale = false;
+        bool have_stale_peer = false;
         bool changed = false;
 
         if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
@@ -769,20 +907,20 @@ static void peer_watchdog_task(void *arg)
             for (int t = 0; t < s_rules[i].condition.term_count; t++)
             {
                 um_automation_term_t *term = &s_rules[i].condition.terms[t];
-                if (term->peer_idx == PEER_LOCAL)
-                    continue;
-                if (!s_term_valid[i][t] || now - s_term_ts_ms[i][t] <= PEER_STALE_AFTER_MS)
+                if (!term_is_stale(i, t, now))
                     continue;
 
                 s_term_valid[i][t] = false;
                 s_term_state[i][t] = false;
                 changed = true;
-                if (!have_stale)
+                /* Для локального датчика публиковать "peer unavailable" не нужно:
+                 * в логе уже есть "term N is stale". */
+                if (!have_stale_peer && term->peer_idx != PEER_LOCAL)
                 {
                     strlcpy(stale_peer, peer_id_by_idx(term->peer_idx), sizeof(stale_peer));
                     stale_cap = term->cap;
                     strlcpy(stale_subtype, term->subtype, sizeof(stale_subtype));
-                    have_stale = true;
+                    have_stale_peer = true;
                 }
             }
         }
@@ -790,7 +928,7 @@ static void peer_watchdog_task(void *arg)
             recompute_rules_locked();
         xSemaphoreGive(s_lock);
 
-        if (have_stale && stale_peer[0])
+        if (have_stale_peer && stale_peer[0])
             report_peer_unavailable(stale_peer, stale_cap,
                                     stale_subtype[0] ? stale_subtype : NULL, ESP_ERR_TIMEOUT);
     }

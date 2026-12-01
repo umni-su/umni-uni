@@ -748,7 +748,13 @@ void um_ot_init()
         &ot_handle,
         0); // Ядро 1
 
+    initialized = true;
     ESP_LOGI(TAG, "OpenTherm initialized");
+}
+
+bool um_ot_is_initialized(void)
+{
+    return initialized;
 }
 
 um_ot_data_t um_ot_get_data()

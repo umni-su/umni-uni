@@ -38,6 +38,10 @@ extern "C"
         um_automation_op_t op;
         double value;      // Пороговое значение
         double hysteresis; // Гистерезис, 0 = выключен
+        /* Необязательные границы правдоподобного значения.
+         * NAN — граница не задана, проверка не выполняется. */
+        double min_value;
+        double max_value;
     } um_automation_term_t;
 
     /** Условие правила: тип any (ИЛИ) или all (И), список условий в if.rules. */

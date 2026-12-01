@@ -75,6 +75,9 @@ void um_opentherm_control_task_handler(void *pvParameter);
 
 void um_ot_init();
 
+/** true — NVS-состояние уже загружено, setters можно применять. */
+bool um_ot_is_initialized(void);
+
 esp_err_t um_ot_set_boiler_status(
     bool enable_central_heating,
     bool enable_hot_water,
