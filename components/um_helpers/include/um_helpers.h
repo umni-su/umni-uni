@@ -73,3 +73,16 @@ esp_err_t um_mdns_add_service(const char *instance_name,
 esp_err_t um_mdns_add_discovery(void);
 
 bool um_helpers_mdns_running(void);
+
+// Максимальная длина title в байтах (UTF-8, около 32 кириллических символов)
+#define UM_TITLE_MAX_LEN 64
+
+// Проверка title перед записью: непустой, не длиннее UM_TITLE_MAX_LEN, без управляющих
+// символов, символов <>&"'`\ и пробелов по краям
+esp_err_t um_helpers_validate_title(const char *title);
+
+// Очистка title для публикации: убирает запрещённые символы, обрезает по границе UTF-8
+esp_err_t um_helpers_sanitize_title(const char *in, char *out, size_t out_len);
+
+// Обновляет TXT-запись title у запущенного сервиса _umni_api._tcp
+esp_err_t um_mdns_update_title(void);

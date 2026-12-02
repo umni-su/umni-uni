@@ -1769,7 +1769,7 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
  * JSON формат:
  * {
  *   // Системные настройки
- *   "title": "My Device",
+ *   "title": "My Device",        // до 64 байт, без <>&"'`\ и управляющих символов
  *   "username": "admin",
  *   "password": "1234",
  *   "ntp": "pool.ntp.org",
@@ -1825,8 +1825,17 @@ static esp_err_t um_webserver_configuration_handler(httpd_req_t *req, cJSON *inp
     cJSON *title = cJSON_GetObjectItem(input, "title");
     if (cJSON_IsString(title) && strlen(title->valuestring) > 0)
     {
+        if (um_helpers_validate_title(title->valuestring) != ESP_OK)
+        {
+            ESP_LOGW(REST_TAG, "Title rejected: invalid characters or length");
+            return ESP_ERR_INVALID_ARG;
+        }
         um_nvs_write_str(UM_NVS_KEY_TITLE, title->valuestring);
         ESP_LOGI(REST_TAG, "Title saved: %s", title->valuestring);
+
+        esp_err_t mdns_err = um_mdns_update_title();
+        if (mdns_err != ESP_OK && mdns_err != ESP_ERR_INVALID_STATE)
+            ESP_LOGW(REST_TAG, "mDNS title update failed: %s", esp_err_to_name(mdns_err));
     }
 
     if (change_credentials)

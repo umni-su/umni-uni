@@ -15,6 +15,8 @@
 
 #define DEVICE_NAME_PREFIX "umni-"
 #define DEVICE_NAME_MAX_LEN 32
+#define UM_MDNS_API_SERVICE "_umni_api"
+#define UM_MDNS_API_PROTO "_tcp"
 
 static const char *TAG = "helpers";
 static const char *MDNS_TAG = "mdns";
@@ -471,7 +473,7 @@ esp_err_t um_mdns_add_basic_services(void)
 {
     ESP_LOGI(MDNS_TAG, "Adding basic mDNS services...");
 
-    // 1. HTTP сервис (для веб-интерфейса)
+    // HTTP сервис (для веб-интерфейса)
     mdns_txt_item_t http_txt[] = {
         {"path", "/api/"},
         {"api_version", "1.0"}};
@@ -483,21 +485,6 @@ esp_err_t um_mdns_add_basic_services(void)
     if (err != ESP_OK)
     {
         ESP_LOGW(MDNS_TAG, "Failed to add HTTP service: %d", err);
-    }
-
-    // 2. Home Assistant API (для автоматического обнаружения)
-    mdns_txt_item_t ha_txt[] = {
-        {"api", "true"},
-        {"version", CONFIG_UMNI_FW_VERSION},
-        {"device_class", "controller"}};
-
-    err = mdns_service_add("UMNI HA Integration",
-                           "_homeassistant", "_tcp", 8123,
-                           ha_txt,
-                           sizeof(ha_txt) / sizeof(ha_txt[0]));
-    if (err != ESP_OK)
-    {
-        ESP_LOGW(MDNS_TAG, "Failed to add HA service: %d", err);
     }
 
     ESP_LOGI(MDNS_TAG, "Basic services added");
@@ -573,42 +560,148 @@ esp_err_t um_mdns_add_service(const char *instance_name,
     return err;
 }
 
-// Специальная функция для Home Assistant discovery
+static bool title_char_forbidden(unsigned char c)
+{
+    return c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == '&' ||
+           c == '"' || c == '\'' || c == '`' || c == '\\';
+}
+
+// Обрезает неполный UTF-8 символ в конце строки длиной *n
+static void title_cut_partial_utf8(char *s, size_t *n)
+{
+    size_t k = *n;
+    while (k > 0 && ((unsigned char)s[k - 1] & 0xC0) == 0x80)
+        k--;
+    if (k == 0)
+    {
+        *n = 0;
+        return;
+    }
+    unsigned char lead = (unsigned char)s[k - 1];
+    size_t seq = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3
+                                : lead >= 0xC0   ? 2
+                                                 : 1;
+    if ((k - 1) + seq > *n)
+        *n = k - 1;
+}
+
+esp_err_t um_helpers_validate_title(const char *title)
+{
+    if (!title)
+        return ESP_ERR_INVALID_ARG;
+
+    size_t len = strlen(title);
+    if (len == 0 || len > UM_TITLE_MAX_LEN)
+        return ESP_ERR_INVALID_ARG;
+
+    if (title[0] == ' ' || title[len - 1] == ' ')
+        return ESP_ERR_INVALID_ARG;
+
+    for (size_t i = 0; i < len; i++)
+    {
+        if (title_char_forbidden((unsigned char)title[i]))
+            return ESP_ERR_INVALID_ARG;
+    }
+    return ESP_OK;
+}
+
+esp_err_t um_helpers_sanitize_title(const char *in, char *out, size_t out_len)
+{
+    if (!in || !out || out_len == 0)
+        return ESP_ERR_INVALID_ARG;
+
+    size_t limit = out_len - 1;
+    if (limit > UM_TITLE_MAX_LEN)
+        limit = UM_TITLE_MAX_LEN;
+
+    size_t n = 0;
+    for (const char *p = in; *p; p++)
+    {
+        if (title_char_forbidden((unsigned char)*p))
+            continue;
+        if (n >= limit)
+            break;
+        out[n++] = *p;
+    }
+    title_cut_partial_utf8(out, &n);
+
+    size_t start = 0;
+    while (start < n && out[start] == ' ')
+        start++;
+    while (n > start && out[n - 1] == ' ')
+        n--;
+
+    if (start > 0)
+        memmove(out, out + start, n - start);
+    n -= start;
+    out[n] = '\0';
+
+    return n > 0 ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+static esp_err_t mdns_title_load(char *out, size_t out_len)
+{
+    char *title = NULL;
+    if (um_nvs_get_title(&title) != ESP_OK || !title)
+        return ESP_ERR_NOT_FOUND;
+
+    esp_err_t err = um_helpers_sanitize_title(title, out, out_len);
+    free(title);
+    return err;
+}
+
+esp_err_t um_mdns_update_title(void)
+{
+    if (!s_mdns_init)
+        return ESP_ERR_INVALID_STATE;
+
+    char title[UM_TITLE_MAX_LEN + 1];
+    if (mdns_title_load(title, sizeof(title)) != ESP_OK)
+    {
+        esp_err_t err = mdns_service_txt_item_remove(UM_MDNS_API_SERVICE, UM_MDNS_API_PROTO, "title");
+        return err == ESP_ERR_NOT_FOUND ? ESP_OK : err;
+    }
+
+    return mdns_service_txt_item_set(UM_MDNS_API_SERVICE, UM_MDNS_API_PROTO, "title", title);
+}
+
+// Специальная функция для discovery (_umni_api._tcp)
 esp_err_t um_mdns_add_discovery(void)
 {
-    um_mdns_txt_item_t discovery[] = {
-        {"unique_id", NULL},
-        {"name", NULL},
-        {"capabilities", NULL}};
-
     // Получаем hostname для unique_id
     char *hostname = NULL;
     um_nvs_get_hostname(&hostname);
 
     char unique_id[64];
     char name[64];
+    char title[UM_TITLE_MAX_LEN + 1];
 
     if (hostname)
     {
         snprintf(unique_id, sizeof(unique_id), "%s", hostname);
         snprintf(name, sizeof(name), "UMNI %s", hostname);
-        discovery[0].value = unique_id; // unique_id
-        discovery[1].value = name;      // name
     }
     else
     {
         uint8_t mac[6];
         esp_read_mac(mac, ESP_MAC_WIFI_STA);
         snprintf(unique_id, sizeof(unique_id), "umni_%02x%02x%02x", mac[3], mac[4], mac[5]);
-        discovery[0].value = unique_id;
-        discovery[1].value = "UMNI Device";
+        snprintf(name, sizeof(name), "UMNI Device");
     }
+
+    um_mdns_txt_item_t discovery[] = {
+        {"unique_id", unique_id},
+        {"name", name},
+        {"title", title}};
+
+    size_t count = mdns_title_load(title, sizeof(title)) == ESP_OK ? 3 : 2;
+
     esp_err_t err = um_mdns_add_service(hostname,
-                                        "_umni_api",
-                                        "_tcp",
+                                        UM_MDNS_API_SERVICE,
+                                        UM_MDNS_API_PROTO,
                                         80,
                                         discovery,
-                                        2);
+                                        count);
 
     if (hostname)
         free(hostname);
