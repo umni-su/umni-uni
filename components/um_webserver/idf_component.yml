@@ -27,6 +27,9 @@ dependencies:
   um_helpers:
     path: ../um_helpers
     version: "*"
+  um_log:
+    path: ../um_log
+    version: "*"
   um_opentherm:
     path: ../um_opentherm
     version: "*"

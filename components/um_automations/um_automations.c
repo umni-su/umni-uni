@@ -1164,6 +1164,7 @@ esp_err_t um_automations_save(void)
         return ESP_ERR_NO_MEM;
 
     esp_err_t err = um_storage_write_json(AUTOMATIONS_FILE, json_str);
+    free(json_str);
     if (err == ESP_OK)
         ESP_LOGI(TAG, "Saved %d rules", count);
     else

@@ -3,7 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 
-static const char *TAG = "UM_WEBHOOKS";
+static const char *TAG = "um_webhooks";
 
 bool um_webhooks_is_enabled(void)
 {
@@ -12,7 +12,7 @@ bool um_webhooks_is_enabled(void)
 
     if (err != ESP_OK)
     {
-        ESP_LOGE(TAG, "Failed to get webhooks enabled status: %s", esp_err_to_name(err));
+        // ESP_LOGE(TAG, "Failed to get webhooks enabled status: %s", esp_err_to_name(err));
         return false;
     }
 
@@ -26,7 +26,7 @@ char *um_webhooks_get_url(void)
 
     if (err != ESP_OK)
     {
-        ESP_LOGE(TAG, "Failed to get webhooks URL: %s", esp_err_to_name(err));
+        // ESP_LOGE(TAG, "Failed to get webhooks URL: %s", esp_err_to_name(err));
         return NULL;
     }
 
@@ -129,7 +129,7 @@ esp_err_t um_webhooks_post_string_timeout(const char *json_string, int timeout_m
 {
     if (!um_webhooks_is_enabled())
     {
-        ESP_LOGI(TAG, "Webhooks are disabled, skipping POST");
+        // ESP_LOGI(TAG, "Webhooks are disabled, skipping POST");
         return ESP_OK;
     }
 

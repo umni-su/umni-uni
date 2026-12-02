@@ -241,10 +241,10 @@ int um_helpers_get_memory_info(um_memory_info_t *info)
         return -1;
     }
 
-    // Информация о внутренней памяти
-    info->total_heap = esp_get_free_heap_size() + esp_get_free_internal_heap_size();
+    // Реальные метрики heap: total — размер кучи, free/min — как в логах ESP-IDF
+    info->total_heap = heap_caps_get_total_size(MALLOC_CAP_8BIT);
     info->free_heap = esp_get_free_heap_size();
-    info->min_free_heap = heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT);
+    info->min_free_heap = esp_get_minimum_free_heap_size();
 
     return 0;
 }

@@ -15,6 +15,7 @@
 #include "um_nvs.h"
 #include "um_store.h"
 #include "um_helpers.h"
+#include "um_log.h"
 #include "um_webserver.h"
 #include "um_capabilities.h"
 #include "um_sockets.h"
@@ -600,6 +601,63 @@ esp_err_t um_webserver_base_post_handler(
 {
     return base_post_handler_from(req, process_data, NULL, 0);
 }
+
+#if UM_FEATURE_ENABLED(LOG)
+static esp_err_t um_webserver_get_log(httpd_req_t *req, cJSON **data)
+{
+    uint16_t limit = 50;
+    esp_log_level_t min_level = ESP_LOG_INFO;
+
+    size_t query_len = httpd_req_get_url_query_len(req);
+    if (query_len > 0)
+    {
+        char *query = malloc(query_len + 1);
+        if (query == NULL)
+        {
+            return ESP_ERR_NO_MEM;
+        }
+        if (httpd_req_get_url_query_str(req, query, query_len + 1) == ESP_OK)
+        {
+            char value[16] = {0};
+            if (httpd_query_key_value(query, "lines", value, sizeof(value)) == ESP_OK)
+            {
+                int parsed = atoi(value);
+                if (parsed > 0)
+                {
+                    limit = (uint16_t)parsed;
+                }
+            }
+            if (httpd_query_key_value(query, "level", value, sizeof(value)) == ESP_OK)
+            {
+                if (strcmp(value, "E") == 0)
+                {
+                    min_level = ESP_LOG_ERROR;
+                }
+                else if (strcmp(value, "W") == 0)
+                {
+                    min_level = ESP_LOG_WARN;
+                }
+            }
+        }
+        free(query);
+    }
+
+    *data = um_log_to_json(limit, min_level);
+    return *data != NULL ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+static esp_err_t um_webserver_delete_log(httpd_req_t *req, cJSON **data)
+{
+    (void)req;
+    *data = cJSON_CreateObject();
+    if (*data == NULL)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON_AddBoolToObject(*data, "cleared", um_log_clear() == ESP_OK);
+    return ESP_OK;
+}
+#endif // UM_FEATURE_ENABLED(LOG)
 
 static esp_err_t get_systeminfo(httpd_req_t *req, cJSON **data)
 {
@@ -2609,6 +2667,10 @@ esp_err_t um_webserver_start(void)
     um_webserver_register_post("/api/state", um_webserver_state_handler);
     um_webserver_register_post("/api/configuration", um_webserver_configuration_handler);
     um_webserver_register_get("/api/configuration", um_webserver_get_configuration);
+#if UM_FEATURE_ENABLED(LOG)
+    um_webserver_register_get("/api/log", um_webserver_get_log);
+    um_webserver_register_delete("/api/log", um_webserver_delete_log);
+#endif
     um_webserver_register_get("/api/wifi/scan", um_webserver_get_wifi_networks);
     um_webserver_register_post("/api/rf/scan", um_webserver_get_rf433_scan);
 

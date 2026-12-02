@@ -241,6 +241,10 @@ esp_err_t um_sockets_reload_discovery(void)
     if (err != ESP_OK || !results)
     {
         discovered_count = 0;
+        if (results)
+        {
+            mdns_query_results_free(results);
+        }
         ESP_LOGW(TAG, "No servers found. Mode: Broadcast");
         return ESP_OK;
     }
@@ -275,7 +279,13 @@ esp_err_t um_sockets_resolve(const char *device_id,
     esp_err_t err = mdns_query_ptr(UM_SOCKETS_MDNS_SERVICE, UM_SOCKETS_MDNS_PROTO,
                                    2000, MAX_REMOTE_SERVERS, &results);
     if (err != ESP_OK || !results)
+    {
+        if (results)
+        {
+            mdns_query_results_free(results);
+        }
         return ESP_ERR_NOT_FOUND;
+    }
 
     esp_err_t found = ESP_ERR_NOT_FOUND;
     for (mdns_result_t *r = results; r && found != ESP_OK; r = r->next)
@@ -349,7 +359,16 @@ esp_err_t um_sockets_init(uint16_t port)
 
     // Запускаем таймер авто-обновления списка серверов
     discovery_timer = xTimerCreate("um_disc", pdMS_TO_TICKS(DISCOVERY_INTERVAL_MS), pdTRUE, NULL, discovery_timer_cb);
-    xTimerStart(discovery_timer, 0);
+    if (discovery_timer == NULL)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTimerStart(discovery_timer, pdMS_TO_TICKS(1000)) != pdPASS)
+    {
+        xTimerDelete(discovery_timer, pdMS_TO_TICKS(1000));
+        discovery_timer = NULL;
+        return ESP_ERR_NO_MEM;
+    }
 
     udp_socket_ready = true;
 
@@ -441,6 +460,15 @@ esp_err_t um_sockets_send_syslog(const char *tag, const char *json_data)
         snprintf(ts_str, sizeof(ts_str), "%" PRIu64, ts);
 
         cJSON *unsigned_env = cJSON_CreateObject();
+        if (!unsigned_env || !data_obj)
+        {
+            cJSON_Delete(unsigned_env);
+            cJSON_Delete(data_obj);
+            free(syslog_pkt);
+            free(hostname);
+            close(sock);
+            return ESP_ERR_NO_MEM;
+        }
         cJSON_AddStringToObject(unsigned_env, "alg", "HS256");
         cJSON_AddStringToObject(unsigned_env, "ctx", "umni.syslog.v1");
         cJSON_AddItemToObject(unsigned_env, "data", data_obj);
@@ -572,8 +600,8 @@ esp_err_t um_sockets_deinit(void)
     // 1. Останавливаем таймер
     if (discovery_timer != NULL)
     {
-        xTimerStop(discovery_timer, 0);
-        xTimerDelete(discovery_timer, 0);
+        xTimerStop(discovery_timer, pdMS_TO_TICKS(1000));
+        xTimerDelete(discovery_timer, pdMS_TO_TICKS(1000));
         discovery_timer = NULL;
     }
 

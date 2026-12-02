@@ -192,6 +192,7 @@ Select-String -Path build/CMakeCache.txt -Pattern '^UMNI_DEVICE:'
 | `UM_FEATURE_AI` / `AI1` / `AI2` | y / y / y | n / n / n | — |
 | `UM_FEATURE_AUTOMATIONS` | y | y | y* |
 | `UM_FEATURE_CRON` | y | y | — |
+| `UM_FEATURE_LOG` | y | y | — |
 
 \* `UM_FEATURE_AUTOMATIONS=y` задаётся в общем `sdkconfig.defaults.esp32`, поэтому
 включается для всех профилей, включая `umni-ot`.
@@ -411,6 +412,11 @@ esptool.py --chip esp32 -p COM29 -b 460800 write_flash "@flash_args"
 
 ### Отладка
 
+Журнал событий (`um_log`, включён в `umni-c1` и `umni-c1-mini`) доступен через
+`GET /api/log?lines=50&level=I` и очищается через `DELETE /api/log`. Это
+ограниченное кольцо в ОЗУ и два файла по 8 КБ в SPIFFS; шумные теги `rest` и
+`STACK` отфильтрованы. Подробности — в `components/um_log/README.md`.
+
 ```powershell
 idf.py openocd          # запустить OpenOCD (плата ESP32-WROVER-KIT)
 idf.py gdb              # подключить GDB
@@ -575,6 +581,7 @@ build/                         артефакты сборки (в git не хр
 | `um_events` | шина событий ESP-IDF (`UMNI_EVENT_*`) |
 | `um_capabilities` | реестр включённых возможностей устройства |
 | `um_nvs`, `um_storage`, `um_store` | NVS, SPIFFS (`/spiffs`), JSON-хранилище |
+| `um_log` | журнал событий: кольцо в ОЗУ + ротация в SPIFFS, REST `/api/log` |
 | `um_network`, `um_wifi`, `um_ethernet` | сеть: Wi-Fi и W5500 (SPI) |
 | `um_sockets`, `um_webserver` | TCP-сокеты, syslog-события, REST API + OTA |
 | `um_webhooks`, `um_trust` | вебхуки, доверенное управление (HMAC) |

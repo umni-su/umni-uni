@@ -1,5 +1,7 @@
-CONFIG_UMNI_FW_VERSION="1.0.1"
+CONFIG_UMNI_FW_VERSION="1.0.2"
 CONFIG_LWIP_MAX_SOCKETS=16
+# Heap tracing включать только временно для диагностики: занимает ~19 КБ DRAM.
+# По умолчанию выключен, код в main.c обёрнут в #ifdef CONFIG_HEAP_TRACING_STANDALONE.
 
 # Tmr Svc: mDNS-дискавери (um_sockets/um_trust) не должен переполнять стек
 CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096

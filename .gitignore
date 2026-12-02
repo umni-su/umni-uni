@@ -82,6 +82,9 @@ Desktop.ini
 
 .vscode/
 
+# Релизные прошивки (tools/release.py)
+releases/
+
 opencode.json
 .openclaw
 

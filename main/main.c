@@ -9,6 +9,18 @@
 #include "um_capabilities.h"
 #include "um_helpers.h"
 #include "um_sockets.h"
+
+#include "esp_heap_caps.h"
+#include "esp_heap_trace.h"
+#include "rom/ets_sys.h"
+#ifdef CONFIG_HEAP_TRACING_STANDALONE
+#define NUM_RECORDS 300
+static heap_trace_record_t s_trace_records[NUM_RECORDS];
+#endif
+
+#if UM_FEATURE_ENABLED(LOG)
+#include "um_log.h"
+#endif
 #include "um_network.h"
 #include "um_automations.h"
 
@@ -96,11 +108,10 @@ static void um_log_task_stack(const char *name, TaskHandle_t handle)
         return;
     }
 
-    UBaseType_t watermark_words = uxTaskGetStackHighWaterMark(handle);
-    ESP_LOGI("STACK", "%-16s watermark: %4u words (%5u bytes free, min ever)",
-             name,
-             (unsigned)watermark_words,
-             (unsigned)(watermark_words * sizeof(StackType_t)));
+    UBaseType_t watermark = uxTaskGetStackHighWaterMark(handle);
+    /* На ESP32 StackType_t = uint8_t, поэтому watermark уже в байтах. */
+    ESP_LOGI("STACK", "%-16s watermark: %4u bytes free (min ever)",
+             name, (unsigned)watermark);
 }
 
 static void um_log_known_task_stacks(void)
@@ -112,6 +123,9 @@ static void um_log_known_task_stacks(void)
         "auto_wd",
         "peer_evt",
         "peer_pub",
+        "um_log",
+        "rf433_task",
+        "rf433_recv",
         "cron",
         "alarm_task",
         "rf433_search",
@@ -146,6 +160,13 @@ static void um_log_known_task_stacks(void)
     ESP_LOGI("STACK", "Free heap: %lu, min free heap: %lu",
              (unsigned long)esp_get_free_heap_size(),
              (unsigned long)esp_get_minimum_free_heap_size());
+
+    size_t free_dma = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    size_t min_dma = heap_caps_get_minimum_free_size(MALLOC_CAP_DMA);
+    size_t largest_dma = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+
+    ESP_LOGW("DMA_STAT", "free=%u, min=%u, max_block=%u",
+             (unsigned)free_dma, (unsigned)min_dma, (unsigned)largest_dma);
 }
 
 typedef struct
@@ -312,21 +333,27 @@ void um_main_event_handler(void *arg, esp_event_base_t base, int32_t id, void *d
 // Обработчик события получения IP
 void um_main_connected_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    if (eth_connected)
-        return;
+    bool was_connected = has_connection;
+
     switch (id)
     {
     case UMNI_EVENT_ETH_CONNECTED:
         eth_connected = true;
-        has_connection = true;
         break;
     case UMNI_EVENT_WIFI_CONNECTED:
         wifi_connected = true;
-        has_connection = true;
         break;
     default:
-        break;
+        return;
     }
+
+    has_connection = eth_connected || wifi_connected;
+    /* Сервисы уже запущены первым интерфейсом — второй лишь резервирует канал. */
+    if (was_connected && has_connection)
+    {
+        return;
+    }
+
     if (has_connection)
     {
         um_helpers_time_init();
@@ -353,27 +380,19 @@ void um_main_connected_handler(void *arg, esp_event_base_t base, int32_t id, voi
 // Обработчик событий отключения от сети
 void um_main_disconnected_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    if (!eth_connected)
-        return;
     switch (id)
     {
     case UMNI_EVENT_ETH_DISCONNECTED:
         eth_connected = false;
-        if (!wifi_connected)
-        {
-            has_connection = false;
-        }
         break;
     case UMNI_EVENT_WIFI_DISCONNECTED:
         wifi_connected = false;
-        if (!eth_connected)
-        {
-            has_connection = false;
-        }
         break;
     default:
-        break;
+        return;
     }
+
+    has_connection = eth_connected || wifi_connected;
     if (!has_connection)
     {
         um_sockets_deinit();
@@ -387,9 +406,71 @@ void um_main_disconnected_handler(void *arg, esp_event_base_t base, int32_t id, 
 // Чтение сенсоров
 void um_main_device_handler(void *args)
 {
+#ifdef CONFIG_HEAP_TRACING_STANDALONE
+    static int s_loop_num = 0;
+#endif
+
     ESP_LOGI("SENSORS", "Start reading sensors");
     while (true)
     {
+#ifdef CONFIG_HEAP_TRACING_STANDALONE
+        s_loop_num++;
+        if (s_loop_num == 2) // Начало окна: 2-й цикл (~63-я секунда работы)
+        {
+            /* ALL: нужен и churn (частые malloc/free), и живые блоки.
+             * Для чистого поиска утечек можно заменить на HEAP_TRACE_LEAKS. */
+            heap_trace_start(HEAP_TRACE_ALL);
+            ESP_LOGW("STACK", "heap trace ALL started, window 60s");
+        }
+        else if (s_loop_num == 3) // Конец окна: ровно один цикл ~60 с
+        {
+            heap_trace_stop();
+            size_t count = heap_trace_get_count();
+            heap_trace_record_t rec;
+            size_t live_big = 0;
+            size_t freed_big = 0;
+            /* Индексы alloced_by/freed_by ограничены CONFIG_HEAP_TRACING_STACK_DEPTH:
+             * при depth=2 обращение к alloced_by[2..5] попадало в freed_by/tailq
+             * и выдавало освобождённые блоки за утечку. */
+            heap_trace_summary_t summary = {0};
+            heap_trace_summary(&summary);
+            ets_printf("=== LOOP 2->3 BIG ALLOCS (count=%u, depth=%d, overflow=%u, allocs=%u, frees=%u) ===\n",
+                       (unsigned)count, CONFIG_HEAP_TRACING_STACK_DEPTH,
+                       (unsigned)summary.has_overflowed,
+                       (unsigned)summary.total_allocations,
+                       (unsigned)summary.total_frees);
+            for (size_t i = 0; i < count; i++)
+            {
+                if (heap_trace_get(i, &rec) != ESP_OK || rec.size < 1024)
+                {
+                    continue;
+                }
+                if (rec.freed)
+                {
+                    freed_big++;
+                }
+                else
+                {
+                    live_big++;
+                }
+                ets_printf("BIG: size=%u addr=%p %s\n", (unsigned)rec.size, rec.address,
+                           rec.freed ? "FREED" : "LIVE");
+                for (int d = 0; d < CONFIG_HEAP_TRACING_STACK_DEPTH; d++)
+                {
+                    ets_printf("  alloc[%d]=%p\n", d, rec.alloced_by[d]);
+                }
+                if (rec.freed)
+                {
+                    for (int d = 0; d < 2 && d < CONFIG_HEAP_TRACING_STACK_DEPTH; d++)
+                    {
+                        ets_printf("  free[%d]=%p\n", d, rec.freed_by[d]);
+                    }
+                }
+            }
+            ets_printf("=== END LOOP 2->3: big live=%u, big freed=%u ===\n",
+                       (unsigned)live_big, (unsigned)freed_big);
+        }
+#endif
 #if UM_FEATURE_ENABLED(ONEWIRE)
         const um_onewire_state_t *onewire_state = um_onewire_get_state();
         if (onewire_state->initialized)
@@ -482,6 +563,7 @@ void um_main_device_handler(void *args)
         }
 #endif
         um_log_known_task_stacks();
+
         vTaskDelay(60000 / portTICK_PERIOD_MS);
     }
     vTaskDelete(NULL);
@@ -496,10 +578,21 @@ void shutdown_handler()
 #if UM_FEATURE_ENABLED(OPENCOLLECTORS)
     um_opencollectors_all_off();
 #endif
+#if UM_FEATURE_ENABLED(LOG)
+    um_log_flush_sync();
+#endif
 }
 
 void app_main(void)
 {
+#ifdef CONFIG_HEAP_TRACING_STANDALONE
+    esp_err_t trace_err = heap_trace_init_standalone(s_trace_records, NUM_RECORDS);
+    if (trace_err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "heap trace init failed: %s", esp_err_to_name(trace_err));
+    }
+#endif
+
     um_webserver_mark_ota();
 
     ESP_LOGI(TAG, "========================================");
@@ -512,6 +605,11 @@ void app_main(void)
     um_events_init();
     um_nvs_init();
     um_storage_init("/spiffs", NULL, 5, true);
+#if UM_FEATURE_ENABLED(LOG)
+    um_log_init();
+    ESP_LOGI("boot", "UMNI %s, reset reason: %d",
+             CONFIG_UMNI_FW_VERSION, (int)esp_reset_reason());
+#endif
     um_nvs_get_hostname(&hostname);
 
 #if UM_FEATURE_ENABLED(TRUST)
@@ -520,13 +618,27 @@ void app_main(void)
 
     um_automations_init();
 
-    ESP_ERROR_CHECK(um_event_subscribe(UMNI_EVENT_ANY, um_main_event_handler, NULL));
+/* Подписки не должны уводить устройство в abort: ошибка логируется и меняет
+ * только соответствующий поток событий. */
+#define UM_SUBSCRIBE(event, handler)                                                      \
+    do                                                                                    \
+    {                                                                                     \
+        esp_err_t err = um_event_subscribe((event), (handler), NULL);                     \
+        if (err != ESP_OK)                                                                \
+        {                                                                                 \
+            ESP_LOGE(TAG, "subscribe %d failed: %s", (int)(event), esp_err_to_name(err)); \
+        }                                                                                 \
+    } while (0)
 
-    ESP_ERROR_CHECK(um_event_subscribe(UMNI_EVENT_ETH_CONNECTED, um_main_connected_handler, NULL));
-    ESP_ERROR_CHECK(um_event_subscribe(UMNI_EVENT_ETH_DISCONNECTED, um_main_disconnected_handler, NULL));
+    UM_SUBSCRIBE(UMNI_EVENT_ANY, um_main_event_handler);
 
-    ESP_ERROR_CHECK(um_event_subscribe(UMNI_EVENT_WIFI_CONNECTED, um_main_connected_handler, NULL));
-    ESP_ERROR_CHECK(um_event_subscribe(UMNI_EVENT_WIFI_DISCONNECTED, um_main_disconnected_handler, NULL));
+    UM_SUBSCRIBE(UMNI_EVENT_ETH_CONNECTED, um_main_connected_handler);
+    UM_SUBSCRIBE(UMNI_EVENT_ETH_DISCONNECTED, um_main_disconnected_handler);
+
+    UM_SUBSCRIBE(UMNI_EVENT_WIFI_CONNECTED, um_main_connected_handler);
+    UM_SUBSCRIBE(UMNI_EVENT_WIFI_DISCONNECTED, um_main_disconnected_handler);
+
+#undef UM_SUBSCRIBE
 
     // Создаем очередь для сенсоров
     sensor_queue = xQueueCreate(20, sizeof(sensor_queue_item_t));
