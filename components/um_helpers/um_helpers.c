@@ -348,6 +348,7 @@ esp_err_t um_helpers_get_systeminfo(cJSON **data)
     }
 
     cJSON_AddStringToObject(systeminfo, "fw_ver", CONFIG_UMNI_FW_VERSION);
+    cJSON_AddStringToObject(systeminfo, "device", UMNI_DEVICE);
     cJSON_AddNumberToObject(systeminfo, "uptime", esp_timer_get_time());
     cJSON_AddNumberToObject(systeminfo, "reset_reason", (int)esp_reset_reason());
 

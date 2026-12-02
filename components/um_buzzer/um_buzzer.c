@@ -138,8 +138,6 @@ esp_err_t um_buzzer_beep_in_task(uint8_t beeps, uint16_t on_time_ms, uint16_t of
     if (running)
         return ESP_ERR_INVALID_STATE;
 
-    running = true;
-
     if (beeps == 0)
     {
         return ESP_OK;
@@ -150,6 +148,8 @@ esp_err_t um_buzzer_beep_in_task(uint8_t beeps, uint16_t on_time_ms, uint16_t of
     {
         return ESP_ERR_NO_MEM;
     }
+
+    running = true;
 
     params->beeps = beeps;
     params->on_time_ms = on_time_ms;
@@ -168,6 +168,7 @@ esp_err_t um_buzzer_beep_in_task(uint8_t beeps, uint16_t on_time_ms, uint16_t of
     if (result != pdPASS)
     {
         free(params);
+        running = false;
         return ESP_FAIL;
     }
 

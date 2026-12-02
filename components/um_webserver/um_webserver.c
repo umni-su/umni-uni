@@ -8,6 +8,8 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_image_format.h"
+#include "esp_app_desc.h"
+#include "esp_heap_caps.h"
 #include "mbedtls/md.h"
 #include "mbedtls/constant_time.h"
 
@@ -74,6 +76,8 @@
 #endif
 
 #define OTA_BUFFER_SIZE 4096
+#define OTA_MIN_DMA_BLOCK 4096
+#define UM_RESTART_TASK_STACK 4096
 #define OTA_MAX_FILE_SIZE (5 * 1024 * 1024)
 
 static const char *REST_TAG = "um_webserver";
@@ -677,7 +681,7 @@ static void um_restart(void *arg)
 
 static esp_err_t um_webserver_reboot_handler(httpd_req_t *req, cJSON **data)
 {
-    xTaskCreatePinnedToCore(um_restart, "restart", configMINIMAL_STACK_SIZE, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(um_restart, "restart", UM_RESTART_TASK_STACK, NULL, 2, NULL, 0);
     *data = cJSON_CreateObject();
     return ESP_FAIL;
 }
@@ -2326,6 +2330,24 @@ static esp_err_t um_webserver_get_wifi_networks(httpd_req_t *req, cJSON **output
 }
 
 /**
+ * @brief Проверяет, что образ собран для этого устройства (сравнивается project_name из esp_app_desc_t)
+ */
+static bool ota_image_is_for_this_device(const uint8_t *buf, size_t len)
+{
+    const size_t desc_offset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+    if (len < desc_offset + sizeof(esp_app_desc_t))
+        return false;
+
+    esp_app_desc_t desc;
+    memcpy(&desc, buf + desc_offset, sizeof(desc));
+    if (desc.magic_word != ESP_APP_DESC_MAGIC_WORD)
+        return false;
+
+    const esp_app_desc_t *self = esp_app_get_description();
+    return strncmp(desc.project_name, self->project_name, sizeof(desc.project_name)) == 0;
+}
+
+/**
  * @brief POST /api/ota/update - Обновление прошивки по воздуху
  *
  * Принимает бинарный файл прошивки и выполняет OTA обновление
@@ -2384,6 +2406,50 @@ static esp_err_t um_webserver_ota_update_handler(httpd_req_t *req, const uint8_t
     ESP_LOGI(OTA_TAG, "OTA partition: %s (offset: 0x%x, size: %d)",
              ota_partition->label, ota_partition->address, ota_partition->size);
 
+    // Читаем начало образа и проверяем, что прошивка для этого устройства
+    size_t head_size = (req->content_len < OTA_BUFFER_SIZE) ? req->content_len : OTA_BUFFER_SIZE;
+    size_t head_read = 0;
+    while (head_read < head_size)
+    {
+        int received = httpd_req_recv(req, (char *)ota_buffer + head_read, head_size - head_read);
+        if (received <= 0)
+        {
+            ESP_LOGE(OTA_TAG, "Receive error while reading image header: %d", received);
+            free(ota_buffer);
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Failed to receive data\"}");
+            return ESP_FAIL;
+        }
+        head_read += received;
+    }
+
+    if (!ota_image_is_for_this_device(ota_buffer, head_read))
+    {
+        ESP_LOGE(OTA_TAG, "Firmware image is not for this device");
+        free(ota_buffer);
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Firmware is not for this device\"}");
+        return ESP_FAIL;
+    }
+
+    // SPI-драйвер Ethernet (W5500) выделяет DMA-буферы на каждую транзакцию.
+    // При фрагментации этой памяти во время записи OTA возможен сбой, поэтому не начинаем.
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < OTA_MIN_DMA_BLOCK)
+    {
+        ESP_LOGE(OTA_TAG, "Not enough DMA-capable memory for OTA");
+        free(ota_buffer);
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Not enough memory, try again later\"}");
+        return ESP_FAIL;
+    }
+
+#if UM_FEATURE_ENABLED(BUZZER)
+    um_buzzer_beep_in_task(1, 60, 0);
+#endif
+
     // Начинаем OTA
     err = esp_ota_begin(ota_partition, OTA_SIZE_UNKNOWN, &ota_handle);
     if (err != ESP_OK)
@@ -2406,6 +2472,22 @@ static esp_err_t um_webserver_ota_update_handler(httpd_req_t *req, const uint8_t
         md_started = true;
 
     int last_progress = -1;
+
+    err = esp_ota_write(ota_handle, ota_buffer, head_read);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(OTA_TAG, "esp_ota_write failed: %s", esp_err_to_name(err));
+        esp_ota_abort(ota_handle);
+        free(ota_buffer);
+        mbedtls_md_free(&md_ctx);
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Failed to write OTA data\"}");
+        return ESP_FAIL;
+    }
+    if (md_started)
+        mbedtls_md_update(&md_ctx, ota_buffer, head_read);
+    total_received = head_read;
 
     // Принимаем данные чанками и записываем в OTA
     while (total_received < req->content_len)
@@ -2460,9 +2542,6 @@ static esp_err_t um_webserver_ota_update_handler(httpd_req_t *req, const uint8_t
                 last_progress = progress;
                 ESP_LOGI(OTA_TAG, "OTA progress: %d%% (%zu/%zu bytes)",
                          progress, total_received, req->content_len);
-#if UM_FEATURE_ENABLED(BUZZER)
-                um_buzzer_beep_in_task(1, 60, 0);
-#endif
             }
         }
     }
@@ -2544,9 +2623,12 @@ static esp_err_t um_webserver_ota_update_handler(httpd_req_t *req, const uint8_t
     }
 
     ESP_LOGI(OTA_TAG, "OTA update successful! Rebooting in 5 seconds...");
+#if UM_FEATURE_ENABLED(BUZZER)
+    um_buzzer_beep_in_task(2, 60, 60);
+#endif
 
     // Перезагрузка (используем вашу существующую функцию um_restart)
-    xTaskCreatePinnedToCore(um_restart, "ota_restart", configMINIMAL_STACK_SIZE, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(um_restart, "ota_restart", UM_RESTART_TASK_STACK, NULL, 2, NULL, 0);
 
     return ESP_OK;
 }

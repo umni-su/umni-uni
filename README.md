@@ -407,7 +407,10 @@ esptool.py --chip esp32 -p COM29 -b 460800 write_flash "@flash_args"
 В прошивке две OTA-секции (`ota_0`, `ota_1`), образ обновляется через
 `POST /api/ota/update` webserver-компонента (`um_webserver`). Авторизация —
 как у остальных `/api/*` (Bearer-токен / trust HMAC, см.
-`components/um_trust/README.md`). После неудачного OTA можно вернуться командой
+`components/um_trust/README.md`). Перед записью в партицию прошивка проверяет
+`project_name` образа: он должен совпадать с её собственным (профилем сборки),
+иначе ответ `400 Firmware is not for this device`. Тип устройства виден в
+`GET /api/systeminfo` в поле `device`. После неудачного OTA можно вернуться командой
 `idf.py -p COM29 erase-otadata`.
 
 ### Отладка
