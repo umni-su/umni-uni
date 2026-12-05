@@ -113,6 +113,6 @@ void um_ot_set_heat_curve_ratio(int ratio);
 
 char *um_ot_get_status_json(void);
 
-void um_ot_detect_supported_features(void);
+esp_err_t um_ot_detect_supported_features(void);
 
 #endif

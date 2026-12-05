@@ -641,3 +641,69 @@ POST /api/state
 - История хранится в `um_store` с именем серийного номера датчика, поэтому в ответе есть history для каждого датчика и суммарная `history` с `name: "onewire"` (отсортирована по времени).
 - Если измерений ещё нет, `history` у датчика равен `null` (а не `{"error":"no data"}`).
 - `um_store_save()`/`um_store_load()` сейчас заглушки: история живёт только в оперативной памяти и сбрасывается после перезагрузки.
+
+## Формат `/api/state` для OpenTherm
+
+Запрос:
+
+```http
+POST /api/state
+{"capability":"opentherm"}
+```
+
+В `data.state` возвращается объект из `um_ot_get_status_json()`:
+текущие значения, `boiler_config`, `bounds`, `faults` (при ошибке),
+`supported_features` и `properties`.
+
+```json
+{
+  "success": true,
+  "data": {
+    "state": {
+      "en": true,
+      "adapter_success": true,
+      "ch_sp": 60,
+      "dhw_sp": 50,
+      "boiler_temperature": 51.0,
+      "supported_features": {
+        "modulation_read": true,
+        "dhw_present": true,
+        "ch_setpoint": true,
+        "dhw_setpoint": true,
+        "pressure": true
+      },
+      "properties": {
+        "ch_sp": {
+          "supported": true,
+          "read": true,
+          "write": true,
+          "value": 60,
+          "min": 35,
+          "max": 80,
+          "unit": "C"
+        },
+        "modulation": {
+          "supported": true,
+          "read": true,
+          "write": false,
+          "value": 42.5,
+          "unit": "%"
+        },
+        "pressure": {
+          "supported": true,
+          "read": true,
+          "write": false,
+          "value": 1.8,
+          "unit": "bar"
+        }
+      }
+    }
+  }
+}
+```
+
+`properties` — расширенное представление для UI: `supported` (поддерживает ли
+котёл), `read`/`write`, `value` (`null`, если не поддержано), `min`/`max`
+(для записываемых свойств с диапазоном) и `unit`. Поля верхнего уровня
+сохранены для обратной совместимости. Доступность и формат описаны в
+`components/um_opentherm/README.md`.

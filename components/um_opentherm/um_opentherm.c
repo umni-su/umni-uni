@@ -125,7 +125,10 @@ void um_opentherm_event_handler(void *handler_arg, esp_event_base_t base, int32_
 }
 
 /**
- * @brief Чтение конфигурации котла (выполняется один раз при старте)
+ * @brief Чтение конфигурации котла (ID 3, 125, 127).
+ *
+ * Вызывается после каждого успешного обмена статусом, поэтому конфигурация
+ * остаётся актуальной без отдельного таймера.
  */
 static void um_ot_read_slave_configuration(void)
 {
@@ -150,6 +153,10 @@ static void um_ot_read_slave_configuration(void)
     ESP_LOGI(TAG, "====== SLAVE INFO ======");
     ESP_LOGI(TAG, "Slave OT Version: %.1f", ot_data.slave_ot_version);
     ESP_LOGI(TAG, "Slave Version: %08lX", ot_data.slave_product_version);
+
+    /* ID 1 (control setpoint) обязателен по OpenTherm v2.2 §5.2.
+     * Поддержка ID 56 (DHW setpoint) определяется отдельно в detection. */
+    ot_data.supported.ch_setpoint = true;
 }
 
 static void um_ot_read_one_sensor(void)
@@ -573,7 +580,10 @@ void um_opentherm_control_task_handler(void *pvParameter)
     // Добавьте переменную состояния в начало файла
     static int sensor_step = 0;
 
-    um_ot_detect_supported_features();
+    /* Detection нельзя запускать до появления связи с котлом: иначе все
+     * supported-флаги обнулятся и больше не обновятся до перезагрузки. */
+    bool supported_detected = false;
+    TickType_t last_detect_attempt = 0;
 
     while (1)
     {
@@ -585,8 +595,22 @@ void um_opentherm_control_task_handler(void *pvParameter)
         um_ot_send_master_status();
         if (um_ot_response_ok())
         {
-            // um_ot_detect_supported_features();
             um_ot_read_configuration(); // TODO move to other better place
+
+            if (!supported_detected)
+            {
+                TickType_t now = xTaskGetTickCount();
+                if (last_detect_attempt == 0 ||
+                    (now - last_detect_attempt) >= pdMS_TO_TICKS(30000))
+                {
+                    last_detect_attempt = now;
+                    if (um_ot_detect_supported_features() == ESP_OK)
+                    {
+                        supported_detected = true;
+                    }
+                }
+            }
+
             //  Всегда отправляем уставки
             esp_ot_set_boiler_temperature(targetCHTemp);
             esp_ot_set_dhw_setpoint(targetDHWTemp);
@@ -916,6 +940,121 @@ void um_ot_update_state(bool otch, int otdhwsp, int ottbsp)
              otch, ottbsp, otdhwsp);
 }
 
+/* ------------------------------------------------------------------ */
+/* Свойства OpenTherm для /api/state                                  */
+/* ------------------------------------------------------------------ */
+
+static cJSON *um_ot_property_create(bool supported, bool readable, bool writable)
+{
+    cJSON *property = cJSON_CreateObject();
+    if (property == NULL)
+    {
+        return NULL;
+    }
+
+    cJSON_AddBoolToObject(property, "supported", supported);
+    cJSON_AddBoolToObject(property, "read", readable);
+    cJSON_AddBoolToObject(property, "write", writable);
+    return property;
+}
+
+static void um_ot_property_add_bool(cJSON *properties, const char *name,
+                                    bool supported, bool readable, bool writable,
+                                    bool value)
+{
+    if (properties == NULL)
+    {
+        return;
+    }
+
+    cJSON *property = um_ot_property_create(supported, readable, writable);
+    if (property == NULL)
+    {
+        return;
+    }
+
+    if (supported)
+    {
+        cJSON_AddBoolToObject(property, "value", value);
+    }
+    else
+    {
+        cJSON_AddNullToObject(property, "value");
+    }
+
+    cJSON_AddItemToObject(properties, name, property);
+}
+
+static void um_ot_property_add_number(cJSON *properties, const char *name,
+                                      bool supported, bool readable, bool writable,
+                                      double value, const char *unit)
+{
+    if (properties == NULL)
+    {
+        return;
+    }
+
+    cJSON *property = um_ot_property_create(supported, readable, writable);
+    if (property == NULL)
+    {
+        return;
+    }
+
+    if (supported)
+    {
+        cJSON_AddNumberToObject(property, "value", value);
+    }
+    else
+    {
+        cJSON_AddNullToObject(property, "value");
+    }
+
+    if (unit != NULL)
+    {
+        cJSON_AddStringToObject(property, "unit", unit);
+    }
+
+    cJSON_AddItemToObject(properties, name, property);
+}
+
+static void um_ot_property_add_number_range(cJSON *properties, const char *name,
+                                            bool supported, bool readable, bool writable,
+                                            double value, double min, double max,
+                                            const char *unit)
+{
+    if (properties == NULL)
+    {
+        return;
+    }
+
+    cJSON *property = um_ot_property_create(supported, readable, writable);
+    if (property == NULL)
+    {
+        return;
+    }
+
+    if (supported)
+    {
+        cJSON_AddNumberToObject(property, "value", value);
+        if (max > min)
+        {
+            cJSON_AddNumberToObject(property, "min", min);
+            cJSON_AddNumberToObject(property, "max", max);
+        }
+    }
+    else
+    {
+        cJSON_AddNullToObject(property, "value");
+    }
+
+    if (unit != NULL)
+    {
+        cJSON_AddStringToObject(property, "unit", unit);
+    }
+
+    cJSON_AddItemToObject(properties, name, property);
+}
+
 /**
  * @brief Получить JSON-строку со всеми данными состояния OpenTherm
  * @return char* JSON-строка (должна быть освобождена через free() после использования)
@@ -1027,6 +1166,11 @@ char *um_ot_get_status_json(void)
         }
     }
 
+    bool connected = ot_data.adapter_success;
+    bool dhw_present = ot_data.slave_config.dhw_present;
+    bool ch2_present = ot_data.slave_config.ch2_present;
+    bool cooling_supported = ot_data.slave_config.cooling_supported;
+
     cJSON *supported = cJSON_CreateObject();
     if (supported)
     {
@@ -1038,9 +1182,98 @@ char *um_ot_get_status_json(void)
         cJSON_AddBoolToObject(supported, "return_temperature", ot_data.supported.return_temp);
         cJSON_AddBoolToObject(supported, "pressure", ot_data.supported.pressure);
         cJSON_AddBoolToObject(supported, "flow_rate", ot_data.supported.flow_rate);
-        cJSON_AddBoolToObject(supported, "dhw_present", ot_data.slave_config.dhw_present);
+        cJSON_AddBoolToObject(supported, "dhw_present", dhw_present);
         cJSON_AddBoolToObject(supported, "modulating", ot_data.slave_config.control_type != 0);
+
+        /* Дополнительные свойства, которые нужны фронтенду для выбора
+         * отображаемых элементов. ID 1 (Control setpoint) обязателен,
+         * поэтому ch_setpoint считается поддержанным при наличии связи. */
+        cJSON_AddBoolToObject(supported, "ch_setpoint", ot_data.supported.ch_setpoint);
+        cJSON_AddBoolToObject(supported, "dhw_setpoint", ot_data.supported.dhw_setpoint);
+        cJSON_AddBoolToObject(supported, "boiler_temperature", connected);
+        cJSON_AddBoolToObject(supported, "dhw_temperature", connected && dhw_present);
+        cJSON_AddBoolToObject(supported, "flame", connected);
+        cJSON_AddBoolToObject(supported, "fault", connected);
+        cJSON_AddBoolToObject(supported, "ch2_present", ch2_present);
+        cJSON_AddBoolToObject(supported, "cooling_supported", cooling_supported);
+        cJSON_AddBoolToObject(supported, "pump_control_allowed", ot_data.slave_config.pump_control_allowed);
+
         cJSON_AddItemToObject(root, "supported_features", supported);
+    }
+
+    /* Свойства с метаданными для чтения/записи.
+     * Формат:
+     *   "name": {
+     *     "supported": bool,  // поддерживает ли котёл/режим
+     *     "read": bool,       // можно ли прочитать
+     *     "write": bool,      // можно ли записать/включить
+     *     "value": <value|null>,
+     *     "min"/"max": number, // только для записываемых с известным диапазоном
+     *     "unit": string
+     *   }
+     */
+    cJSON *properties = cJSON_CreateObject();
+    if (properties)
+    {
+        bool ch_supported = connected && ot_data.supported.ch_setpoint;
+        bool dhw_connected = connected && dhw_present;
+        bool dhw_sp_supported = connected && ot_data.supported.dhw_setpoint;
+        bool mod_supported = connected && ot_data.supported.modulation_write;
+        bool hcr_supported = connected && ot_data.supported.heat_curve_write;
+        bool modulation_supported = connected && ot_data.supported.modulation;
+        bool return_temp_supported = connected && ot_data.supported.return_temp;
+        bool outside_temp_supported = connected && ot_data.supported.outside_temp;
+        bool pressure_supported = connected && ot_data.supported.pressure;
+        bool flow_rate_supported = connected && ot_data.supported.flow_rate;
+        bool ch2_supported = connected && ch2_present;
+        bool cool_supported = connected && cooling_supported;
+
+        um_ot_property_add_bool(properties, "ch_en", connected, true, true, enableCentralHeating);
+        um_ot_property_add_bool(properties, "dhw_en", dhw_connected, true, true, enableHotWater);
+        um_ot_property_add_number_range(properties, "ch_sp", ch_supported, true, true,
+                                        ot_data.ch_sp,
+                                        ot_data.ch_min_max.min, ot_data.ch_min_max.max, "C");
+        um_ot_property_add_number_range(properties, "dhw_sp", dhw_sp_supported, true, true,
+                                        ot_data.dhw_sp,
+                                        ot_data.dhw_min_max.min, ot_data.dhw_min_max.max, "C");
+        um_ot_property_add_bool(properties, "otc_en", outside_temp_supported, true, true,
+                                enableOutsideTemperatureCompensation);
+        um_ot_property_add_bool(properties, "ch2_en", ch2_supported, true, true,
+                                enableCentralHeating2);
+        um_ot_property_add_bool(properties, "cool_en", cool_supported, true, true, enableCooling);
+        um_ot_property_add_number_range(properties, "mod", mod_supported, true, true,
+                                        ot_data.mod, 0, 100, "%");
+        um_ot_property_add_number_range(properties, "hcr", hcr_supported, true, true,
+                                        ot_data.hcr,
+                                        ot_data.curve_bounds.min, ot_data.curve_bounds.max, "C");
+
+        um_ot_property_add_number(properties, "modulation", modulation_supported,
+                                  true, false, ot_data.modulation, "%");
+        um_ot_property_add_number(properties, "boiler_temperature", connected,
+                                  true, false, ot_data.boiler_temperature, "C");
+        um_ot_property_add_number(properties, "dhw_temperature", dhw_connected,
+                                  true, false, ot_data.dhw_temperature, "C");
+        um_ot_property_add_number(properties, "return_temperature", return_temp_supported,
+                                  true, false, ot_data.return_temperature, "C");
+        um_ot_property_add_number(properties, "outside_temperature", outside_temp_supported,
+                                  true, false, ot_data.outside_temperature, "C");
+        um_ot_property_add_number(properties, "pressure", pressure_supported,
+                                  true, false, ot_data.pressure, "bar");
+        um_ot_property_add_number(properties, "flow_rate", flow_rate_supported,
+                                  true, false, ot_data.flow_rate, "l/min");
+        um_ot_property_add_number(properties, "flow_rate_ch2", ch2_supported,
+                                  true, false, ot_data.flow_rate_ch2, "C");
+
+        um_ot_property_add_bool(properties, "ch_active", connected, true, false,
+                                ot_data.central_heating_active);
+        um_ot_property_add_bool(properties, "dhw_active", dhw_connected, true, false,
+                                ot_data.hot_water_active);
+        um_ot_property_add_bool(properties, "flame_on", connected, true, false, ot_data.flame_on);
+        um_ot_property_add_bool(properties, "is_fault", connected, true, false, ot_data.is_fault);
+        um_ot_property_add_number(properties, "status_code", connected,
+                                  true, false, ot_data.status, NULL);
+
+        cJSON_AddItemToObject(root, "properties", properties);
     }
 
     // Преобразуем в строку
@@ -1058,15 +1291,15 @@ char *um_ot_get_status_json(void)
 }
 
 /**
- * @brief Определение поддерживаемых функций котла (один раз при старте)
+ * @brief Определение поддерживаемых функций котла.
+ *
+ * Вызывать только при наличии связи с котлом. При ошибке ранее найденные
+ * флаги не сбрасываются, а функция возвращает ошибку — вызывающий код может
+ * повторить попытку позже.
  */
-/**
- * @brief Определение поддерживаемых функций котла (один раз при старте)
- */
-void um_ot_detect_supported_features(void)
+esp_err_t um_ot_detect_supported_features(void)
 {
-
-    ESP_LOGI(TAG, "=== Detecting boiler supported features (ONE TIME) ===");
+    ESP_LOGI(TAG, "=== Detecting boiler supported features ===");
 
     // Быстрая проверка - есть ли котел?
     esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_STATUS, 0));
@@ -1074,9 +1307,8 @@ void um_ot_detect_supported_features(void)
 
     if (!um_ot_response_ok())
     {
-        ESP_LOGW(TAG, "Boiler not responding, skipping feature detection");
-        memset(&ot_data.supported, 0, sizeof(ot_data.supported));
-        return;
+        ESP_LOGW(TAG, "Boiler not responding, feature detection postponed");
+        return ESP_ERR_TIMEOUT;
     }
 
     unsigned long response;
@@ -1113,7 +1345,15 @@ void um_ot_detect_supported_features(void)
     ot_data.supported.heat_curve_write = (bounds.min > 0 || bounds.max > 0);
     ESP_LOGI(TAG, "Heat curve write: %s", ot_data.supported.heat_curve_write ? "SUPPORTED" : "NOT supported");
 
-    // 5. Проверяем датчики (только чтение) - OK
+    // 5. Проверяем уставку DHW (ID=56) - READ не меняет настройки
+    response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_TDHW_SET, 0));
+    vTaskDelay(pdMS_TO_TICKS(50));
+    msg_type = esp_ot_get_message_type(response);
+    ot_data.supported.dhw_setpoint = ot_data.slave_config.dhw_present &&
+                                     (msg_type != OT_UNKNOWN_DATA_ID);
+    ESP_LOGI(TAG, "DHW setpoint: %s", ot_data.supported.dhw_setpoint ? "SUPPORTED" : "NOT supported");
+
+    // 6. Проверяем датчики (только чтение) - OK
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_TOUTSIDE, 0));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.outside_temp = (msg_type != OT_UNKNOWN_DATA_ID);
@@ -1134,7 +1374,11 @@ void um_ot_detect_supported_features(void)
     ot_data.supported.flow_rate = (msg_type != OT_UNKNOWN_DATA_ID);
     ESP_LOGI(TAG, "Flow rate %s", ot_data.supported.flow_rate ? "SUPPORTED" : "NOT supported");
 
-    ESP_LOGI(TAG, "=== Feature detection complete (one time) ===");
+    // ID 1 (Control setpoint) обязателен по OpenTherm v2.2 §5.2.
+    ot_data.supported.ch_setpoint = true;
+
+    ESP_LOGI(TAG, "=== Feature detection complete ===");
+    return ESP_OK;
 }
 
 #endif // UM_FEATURE_ENABLED(OPENTHERM)

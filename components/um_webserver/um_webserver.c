@@ -889,9 +889,11 @@ static esp_err_t um_webserver_state_handler(httpd_req_t *req, cJSON *input, cJSO
             result = cJSON_CreateObject();
             if (cap == UM_CAP_OPENTHERM)
             {
+#if UM_FEATURE_ENABLED(OPENTHERM)
                 char *ot_json = um_ot_get_status_json();
                 data = cJSON_Parse(ot_json);
                 free(ot_json);
+#endif
             }
             else if (cap == UM_CAP_NTC1)
             {

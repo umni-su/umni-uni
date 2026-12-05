@@ -133,7 +133,6 @@ void app_main(void)
 ```text
 прочитать состояние из NVS
 инициализировать esp_ot
-один раз определить поддерживаемые Data-ID
 цикл:
     если otEnabled == false:
         пауза 4 с
@@ -142,6 +141,8 @@ void app_main(void)
     отправить master status (ID 0)
     если котёл ответил:
         прочитать конфигурацию (bounds, capacity)
+        если поддержка ещё не определена:
+            не чаще раза в 30 с запустить detection
         отправить уставку CH (ID 1)
         отправить уставку DHW (ID 56)
         прочитать один сенсор (по кругу)
@@ -275,15 +276,18 @@ READ-ACK  (id=0, MasterStatus, SlaveStatus)
 - `modulation` — ID 17;
 - `modulation_write` — READ ID 14;
 - `heat_curve` / `heat_curve_write` — ID 58 / bounds ID 50;
+- `dhw_setpoint` — READ ID 56;
 - `outside_temp` — ID 27;
 - `return_temp` — ID 28;
 - `pressure` — ID 18;
 - `flow_rate` — ID 19.
 
-Текущее ограничение: detection выполняется **один раз** при старте задачи,
-ещё до проверки `otEnabled`. Если котёл в этот момент не ответил, все флаги
-остаются `false` до перезагрузки. Повторного detection в рабочем цикле нет.
-Кроме того, READ-проверка write-only ID (например, 14) может дать
+Detection запускается только после успешного обмена с котлом (внутри
+`um_ot_response_ok()`), а не до проверки `otEnabled`. Если котёл не ответил,
+функция возвращает `ESP_ERR_TIMEOUT`, ранее найденные флаги не сбрасываются,
+а попытка повторяется не чаще раза в 30 секунд.
+
+Ограничение: READ-проверка write-only ID (например, 14) может дать
 `UNKNOWN-DATAID` даже если котёл принимает запись.
 
 ---
@@ -307,8 +311,9 @@ READ-ACK  (id=0, MasterStatus, SlaveStatus)
 | `pressure` | Есть датчик давления |
 | `flow_rate` | Есть расходомер DHW |
 
-> Поля `dhw_setpoint` и `ch_setpoint` объявлены, но в текущей реализации
-> не заполняются и не выводятся в JSON.
+> `ch_setpoint` считается поддержанным при наличии связи с котлом
+> (ID 1 обязателен), `dhw_setpoint` — при наличии контура ГВС и успешной
+> READ-проверке ID 56.
 
 ### 6.2. `um_ot_data_t`
 
@@ -389,7 +394,7 @@ READ-ACK  (id=0, MasterStatus, SlaveStatus)
 | Функция | Описание |
 | --- | --- |
 | `char *um_ot_get_status_json(void)` | JSON состояния; вызывающий обязан `free()` |
-| `void um_ot_detect_supported_features(void)` | Повторно определить поддерживаемые ID |
+| `esp_err_t um_ot_detect_supported_features(void)` | Определить поддерживаемые ID; `ESP_ERR_TIMEOUT`, если котёл не ответил |
 | `void um_opentherm_control_task_handler(void *pv)` | Задача управления (создаётся автоматически) |
 
 ---
@@ -469,12 +474,60 @@ READ-ACK  (id=0, MasterStatus, SlaveStatus)
     "pressure": true,
     "flow_rate": false,
     "dhw_present": true,
-    "modulating": true
+    "modulating": true,
+    "ch_setpoint": true,
+    "dhw_setpoint": true,
+    "boiler_temperature": true,
+    "dhw_temperature": true,
+    "flame": true,
+    "fault": true,
+    "ch2_present": false,
+    "cooling_supported": false,
+    "pump_control_allowed": true
+  },
+
+  "properties": {
+    "ch_en":  { "supported": true,  "read": true,  "write": true,  "value": true },
+    "dhw_en": { "supported": true,  "read": true,  "write": true,  "value": true },
+    "ch_sp":  { "supported": true,  "read": true,  "write": true,  "value": 60, "min": 35, "max": 80, "unit": "C" },
+    "dhw_sp": { "supported": true,  "read": true,  "write": true,  "value": 50, "min": 40, "max": 60, "unit": "C" },
+    "otc_en": { "supported": true,  "read": true,  "write": true,  "value": false },
+    "ch2_en": { "supported": false, "read": true,  "write": true,  "value": null },
+    "cool_en":{ "supported": false, "read": true,  "write": true,  "value": null },
+    "mod":    { "supported": true,  "read": true,  "write": true,  "value": 99, "min": 0, "max": 100, "unit": "%" },
+    "hcr":    { "supported": false, "read": true,  "write": true,  "value": null, "unit": "C" },
+
+    "modulation":         { "supported": true,  "read": true, "write": false, "value": 42.5, "unit": "%" },
+    "boiler_temperature": { "supported": true,  "read": true, "write": false, "value": 51.0, "unit": "C" },
+    "dhw_temperature":    { "supported": true,  "read": true, "write": false, "value": 48.0, "unit": "C" },
+    "return_temperature": { "supported": true,  "read": true, "write": false, "value": 42.0, "unit": "C" },
+    "outside_temperature":{ "supported": true,  "read": true, "write": false, "value": 5.0,  "unit": "C" },
+    "pressure":           { "supported": true,  "read": true, "write": false, "value": 1.8,  "unit": "bar" },
+    "flow_rate":          { "supported": false, "read": true, "write": false, "value": null, "unit": "l/min" },
+    "flow_rate_ch2":      { "supported": false, "read": true, "write": false, "value": null, "unit": "C" },
+
+    "ch_active":  { "supported": true,  "read": true, "write": false, "value": true },
+    "dhw_active": { "supported": true,  "read": true, "write": false, "value": false },
+    "flame_on":   { "supported": true,  "read": true, "write": false, "value": true },
+    "is_fault":   { "supported": true,  "read": true, "write": false, "value": false },
+    "status_code":{ "supported": true,  "read": true, "write": false, "value": 0 }
   }
 }
 ```
 
 Объект `faults` присутствует только при `is_fault == true`.
+
+`supported_features` — плоская карта булевых флагов для обратной
+совместимости. `properties` — расширенное представление для UI:
+
+- `supported` — поддерживает ли котёл/режим это свойство;
+- `read` / `write` — можно ли читать и записывать;
+- `value` — значение или `null`, если свойство не поддержано;
+- `min` / `max` — только для записываемых свойств с известным диапазоном;
+- `unit` — единица измерения (`C`, `%`, `bar`, `l/min`).
+
+Поля верхнего уровня (`ch_en`, `ch_sp`, `modulation`, …) сохранены без
+изменений, чтобы не ломать существующий фронтенд.
 
 ### Интеграция с webserver
 
@@ -579,8 +632,8 @@ Content-Type: application/json
 
 ## 11. Текущие особенности и ограничения
 
-- **Detection поддержки — один раз при старте.** Если котёл не ответил,
-  `supported_features` останутся `false` до перезагрузки.
+- **Detection выполняется в рабочем цикле.** После первого успешного
+  обмена с котлом; при ошибке повторяется не чаще раза в 30 с.
 - **READ-проверка write-only ID.** ID 14 может вернуть `UNKNOWN-DATAID`,
   даже если запись поддерживается; надёжнее проверять фактическим WRITE
   или флагами ID 6.
