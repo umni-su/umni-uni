@@ -246,6 +246,8 @@ READ-ACK  (id=0, MasterStatus, SlaveStatus)
 | 0 | Статус мастера/слейва | R |
 | 1 | Control setpoint CH | W |
 | 3 | Конфигурация слейва | R |
+| 4 | Remote request (сброс ошибки) | W |
+| 5 | ASF fault flags + OEM fault code | R |
 | 14 | Максимальная относительная модуляция | W (проверяется READ) |
 | 17 | Текущая относительная модуляция | R |
 | 18 | Давление в CH | R |
@@ -261,6 +263,7 @@ READ-ACK  (id=0, MasterStatus, SlaveStatus)
 | 56 | Уставка DHW | R/W |
 | 57 | Максимальная уставка CH | R/W |
 | 58 | OTC heat curve ratio | R/W |
+| 115 | OEM diagnostic/service code | R |
 | 124/125 | Версия OpenTherm мастера/слейва | W/R |
 | 127 | Версия продукта слейва | R |
 
@@ -328,7 +331,7 @@ Detection запускается только после успешного об
 | Прочее | `modulation`, `pressure`, `flow_rate`, `flow_rate_ch2`, `dhw_setpoint`, `heat_curve_ratio` |
 | Конфигурация | `slave_product_version`, `slave_ot_version`, `slave_config` |
 | Диапазоны | `dhw_min_max`, `ch_min_max`, `curve_bounds` |
-| Ошибки | `asf_flags` |
+| Ошибки | `asf_flags`, `diagnostic`, `fault_code`, `reset_pending`, `reset_result` |
 | Поддержка | `supported` |
 
 `um_ot_get_data()` возвращает структуру **по значению**. Учитывайте, что
@@ -376,7 +379,7 @@ Detection запускается только после успешного об
 | `void um_ot_set_dhw_setpoint(uint8_t temp)` | Уставка DHW, °C (0…100) |
 | `void um_ot_set_modulation_level(int level)` | Максимальная модуляция, % (0…100) |
 | `void um_ot_set_heat_curve_ratio(int ratio)` | Коэффициент кривой нагрева (0…100) |
-| `void um_ot_reset_error(void)` | Запросить сброс ошибки котла |
+| `esp_err_t um_ot_reset_error(void)` | Поставить сброс ошибки котла в очередь |
 | `void um_ot_update_state(bool ch, int dhw_sp, int ch_sp)` | Обновить уставки из внешнего события |
 
 `um_ot_set_boiler_status()` только меняет глобальные флаги; фактическая
@@ -389,13 +392,25 @@ Detection запускается только после успешного об
 сохраняет значение в NVS/`ot_data`, но **не отправляет запись в котёл** —
 в используемой версии `esp_ot` нет setter для ID 58.
 
+`um_ot_reset_error()` не обращается к шине из HTTP-задачи: функция только
+ставит флаг, а команду `ot_reset()` (ID 4) отправляет задача OT после
+очередного успешного обмена статусом. Так исключается параллельный доступ
+к OpenTherm из двух задач. Повторный сброс — не чаще раза в 10 секунд
+(`OT_RESET_COOLDOWN_MS`). Результат доступен в `um_ot_get_data().reset_result`
+и в JSON (`reset_result`).
+
 ### 7.3. Диагностика
 
 | Функция | Описание |
 | --- | --- |
 | `char *um_ot_get_status_json(void)` | JSON состояния; вызывающий обязан `free()` |
+| `const char *um_ot_reset_result_str(int result)` | Строковое имя результата сброса |
 | `esp_err_t um_ot_detect_supported_features(void)` | Определить поддерживаемые ID; `ESP_ERR_TIMEOUT`, если котёл не ответил |
 | `void um_opentherm_control_task_handler(void *pv)` | Задача управления (создаётся автоматически) |
+
+Детали ошибки (ID 5 и ID 115) читаются только при `is_fault == true` и не
+чаще раза в 5 секунд (`OT_FAULT_READ_INTERVAL_MS`). Это отдельные обмены по
+шине, поэтому они не выполняются каждый цикл.
 
 ---
 
@@ -424,6 +439,11 @@ Detection запускается только после успешного об
   "dhw_active": false,
   "flame_on": true,
   "is_fault": false,
+  "diagnostic": false,
+
+  "reset_available": false,
+  "reset_pending": false,
+  "reset_result": "none",
 
   "boiler_temperature": 51.0,
   "return_temperature": 42.0,
@@ -454,6 +474,8 @@ Detection запускается только после успешного об
   },
 
   "faults": {
+    "active": true,
+    "diagnostic": false,
     "service_request": false,
     "can_reset": true,
     "low_water_pressure": false,
@@ -515,7 +537,17 @@ Detection запускается только после успешного об
 }
 ```
 
-Объект `faults` присутствует только при `is_fault == true`.
+Объект `faults` присутствует только при `is_fault == true`. Его поля
+приходят из ID 5 (категории и OEM fault code) и ID 115 (OEM diagnostic
+code); чтение выполняется в задаче OT с интервалом 5 с.
+
+`reset_available` — можно ли сейчас сбросить ошибку (`is_fault` + связь +
+`can_reset`). `reset_pending` — команда принята, но ещё не выполнена.
+`reset_result` — `none`, `ok`, `no_fault`, `remote_reset_disabled` или
+`failed`.
+
+`can_reset` в блоке `faults` — это бит ID 5 «remote reset enabled», то есть
+разрешение котла на удалённый сброс, а не признак активной ошибки.
 
 `supported_features` — плоская карта булевых флагов для обратной
 совместимости. `properties` — расширенное представление для UI:
@@ -553,6 +585,40 @@ Content-Type: application/json
 
 История для OpenTherm в `um_store` пока не пишется — в ответе есть только
 текущее состояние.
+
+### Сброс ошибки котла
+
+Только для локального клиента (Bearer-токен); peer-доступ запрещён.
+
+```http
+POST /api/opentherm/reset
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{}
+```
+
+Ответ:
+
+```json
+{
+  "success": true,
+  "data": {
+    "reset_sent": true,
+    "pending": false,
+    "reason": "ok"
+  }
+}
+```
+
+`reason`: `ok`, `no_fault`, `remote_reset_disabled`, `failed`. Если ошибки
+нет или сброс недоступен, HTTP-ответ всё равно `200`, а результат нужно
+смотреть в `reset_sent`/`reason`. Причина `failed` означает, что котёл не
+подтвердил запись или не ответил.
+
+Если активной ошибки нет, не подключён котёл, сброс уже выполняется или не
+прошёл cooldown, endpoint возвращает `success: false` с `error: "Invalid
+state"`.
 
 ---
 
@@ -650,13 +716,17 @@ Content-Type: application/json
 - **Нет снимка `ot_data`.** `um_ot_get_status_json()` читает структуру,
   которую параллельно обновляет задача OT.
 - **`status_code` всегда 0.** Поле `ot_data.status` нигде не обновляется.
-- **`faults`/`asf_flags` не читаются.** `um_ot_handle_faults()` существует,
-  но не вызывается, поэтому `fault_code`, `asf_flags` и объект `faults`
-  остаются нулевыми даже при `is_fault == true`.
+- **Детали ошибки зависят от котла.** ID 5/115 не обязательны; если котёл
+  их не поддерживает, категории и OEM-коды останутся нулевыми, а `is_fault`
+  всё равно будет достоверным (ID 0).
+- **Первые ~5 секунд после появления ошибки** блок `faults` может содержать
+  нули, пока задача OT не прочитает ID 5/115.
+- **Сброс ошибки — только локально.** Peer-доступ к `/api/opentherm/reset`
+  запрещён; peer-управление CH/DHW через `/api/settings` не затронуто.
 - **Двойной `esp_ot_init()`** — в `um_ot_init()` и в задаче управления.
 - **Есть неиспользуемые функции:** `um_ot_read_sensors()`,
   `um_ot_read_one_sensor()`, `um_ot_send_ch_setpoint()`,
-  `um_ot_send_dhw_setpoint()`, `um_ot_handle_faults()`.
+  `um_ot_send_dhw_setpoint()`.
 - **`um_ot.c` / `um_otrm_*`** — legacy-слой, в текущей логике не
   используется; не добавляйте новый код на `um_otrm_*` без необходимости.
 
@@ -684,6 +754,12 @@ curl -s -X POST http://<IP>/api/settings \
   -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -d '{"setting":"opentherm","values":{"ch_sp":60,"dhw_sp":50}}'
+
+# Сброс ошибки котла
+curl -s -X POST http://<IP>/api/opentherm/reset \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{}'
 ```
 
 Проверьте в логе:

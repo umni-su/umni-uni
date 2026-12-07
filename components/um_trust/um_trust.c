@@ -614,6 +614,9 @@ bool um_trust_enforce(const um_auth_ctx_t *ctx, httpd_req_t *req, cJSON *input)
         return false;
     if (!strncmp(uri, "/api/trust", 9))
         return false;
+    /* Сброс ошибки котла — только локально (Bearer-токен). */
+    if (!strncmp(uri, "/api/opentherm", 14))
+        return false;
     if (!strncmp(uri, "/api/automations", 16))
         return false;
     /* POST /api/settings: peer'ам доступна только секция opentherm

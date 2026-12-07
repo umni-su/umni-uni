@@ -24,6 +24,8 @@
 #define OT_MAIN_LOOP_DELAY_MS 300          // Основная задержка цикла
 #define OT_ERROR_RETRY_DELAY_MS 5000       // Задержка при ошибке
 #define OT_COMMAND_TIMEOUT_MS 100          // Таймаут команды
+#define OT_FAULT_READ_INTERVAL_MS 5000     // Не чаще раза в 5 с читать детали ошибки (ID 5/115)
+#define OT_RESET_COOLDOWN_MS 10000         // Пауза между командами сброса ошибки
 
 static bool communication_established = false;
 static uint8_t comm_fail_count = 0;
@@ -32,7 +34,10 @@ static uint8_t comm_fail_count = 0;
 static uint8_t targetDHWTemp = 59;
 static uint8_t targetCHTemp = 60;
 static bool otEnabled = false;
-static bool needReset = false;
+
+/* Сброс ошибки выполняет только задача OT — HTTP-задача лишь ставит флаг. */
+static volatile bool reset_requested = false;
+static TickType_t last_reset_tick = 0;
 
 bool enableCentralHeating = true;
 bool enableHotWater = true;
@@ -70,6 +75,10 @@ static float last_ch_sp = 0;
 static float last_dhw_sp = 0;
 
 static TickType_t last_sensor_read = 0;
+
+/* Детали ошибки читаются редко: каждый запрос — отдельный обмен по шине. */
+static TickType_t last_fault_read = 0;
+static bool fault_logged = false;
 
 // Счетчик ошибок подряд
 static uint8_t consecutive_errors = 0;
@@ -394,6 +403,7 @@ static bool um_ot_send_master_status(void)
         ot_data.hot_water_active = esp_ot_is_hot_water_active(response);
         ot_data.flame_on = esp_ot_is_flame_on(response);
         ot_data.is_fault = esp_ot_is_fault(response);
+        ot_data.diagnostic = esp_ot_is_diagnostic(response);
 
         return true;
     }
@@ -408,6 +418,12 @@ static bool um_ot_send_master_status(void)
         ESP_LOGW(TAG, "No boiler detected, entering low-communication mode");
         communication_established = false;
         ot_data.adapter_success = false;
+        if (reset_requested)
+        {
+            reset_requested = false;
+            ot_data.reset_pending = false;
+            ot_data.reset_result = UM_OT_RESET_FAILED;
+        }
     }
 
     comm_fail_count++;
@@ -469,51 +485,94 @@ static bool um_ot_send_dhw_setpoint(float setpoint)
 }
 
 /**
- * @brief Обработка ошибок и fault-флагов
+ * @brief Прочитать детали ошибки (ID 5 и ID 115).
+ *
+ * Вызывается только из задачи OT и не чаще OT_FAULT_READ_INTERVAL_MS,
+ * чтобы не перегружать шину. Бит is_fault берётся из ID 0 и здесь не
+ * меняется: ID 5 может быть не реализован котлом.
  */
-static void um_ot_handle_faults(void)
+static void um_ot_refresh_faults(bool force)
 {
     if (!ot_data.is_fault)
-        return;
-
-    // Получаем реальные флаги ошибок
-    esp_ot_asf_flags_t flags = esp_ot_get_asf_flags();
-
-    // Проверяем: если все флаги = 0 и fault_code = 0 и diag_code = 0 - это ложное срабатывание
-    if (flags.fault_code == 0 && flags.diag_code == 0 &&
-        !flags.is_service_request && !flags.can_reset &&
-        !flags.is_low_water_press && !flags.is_gas_flame_fault &&
-        !flags.is_air_press_fault && !flags.is_water_over_temp)
     {
-        ESP_LOGW(TAG, "False fault detected (all flags zero), ignoring");
-        ot_data.is_fault = false; // Сбрасываем ложный fault
+        fault_logged = false;
         return;
     }
 
-    // Настоящая ошибка - логируем
+    TickType_t now = xTaskGetTickCount();
+    if (!force && last_fault_read != 0 &&
+        (now - last_fault_read) < pdMS_TO_TICKS(OT_FAULT_READ_INTERVAL_MS))
+    {
+        return;
+    }
+    last_fault_read = now;
+
+    esp_ot_asf_flags_t flags = esp_ot_get_asf_flags();
     ot_data.asf_flags = flags;
-    ot_data.fault_code = flags.fault_code;
+    ot_data.fault_code = (uint8_t)flags.fault_code;
+
+    if (fault_logged)
+        return;
+    fault_logged = true;
 
     ESP_LOGE(TAG, "=== FAULT DETECTED ===");
-    ESP_LOGE(TAG, "Fault code: %d, Diagnostic code: %d", flags.fault_code, flags.diag_code);
-    ESP_LOGE(TAG, "Service request: %d", flags.is_service_request);
-    ESP_LOGE(TAG, "Can reset: %d", flags.can_reset);
+    ESP_LOGE(TAG, "Fault code: %u, Diagnostic code: %u",
+             (unsigned)(uint8_t)flags.fault_code, flags.diag_code);
+    ESP_LOGE(TAG, "Service request: %d, remote reset: %d",
+             flags.is_service_request, flags.can_reset);
     ESP_LOGE(TAG, "Low water pressure: %d", flags.is_low_water_press);
     ESP_LOGE(TAG, "Gas/flame fault: %d", flags.is_gas_flame_fault);
     ESP_LOGE(TAG, "Air pressure fault: %d", flags.is_air_press_fault);
     ESP_LOGE(TAG, "Water over temperature: %d", flags.is_water_over_temp);
-
-    if (needReset && flags.can_reset)
-    {
-        ot_reset();
-        needReset = false;
-        ESP_LOGI(TAG, "Reset command sent");
-    }
 }
 
 static bool um_ot_response_ok(void)
 {
     return esp_ot_get_last_response_status() == OT_STATUS_SUCCESS;
+}
+
+/**
+ * @brief Выполнить отложенный сброс ошибки.
+ *
+ * Вызывается только из задачи OT после успешного обмена статусом,
+ * когда шина свободна. Один запрос — один обмен, без параллельных
+ * обращений из HTTP-задачи.
+ */
+static void um_ot_process_reset(void)
+{
+    if (!reset_requested)
+        return;
+
+    reset_requested = false;
+    last_reset_tick = xTaskGetTickCount();
+
+    /* Свежие ASF-флаги: can_reset = котёл разрешает remote reset. */
+    um_ot_refresh_faults(true);
+
+    if (!ot_data.is_fault)
+    {
+        ot_data.reset_result = UM_OT_RESET_NO_FAULT;
+        ESP_LOGW(TAG, "Reset skipped: no active fault");
+    }
+    else if (!ot_data.asf_flags.can_reset)
+    {
+        ot_data.reset_result = UM_OT_RESET_NOT_ALLOWED;
+        ESP_LOGW(TAG, "Reset skipped: remote reset disabled by boiler");
+    }
+    else
+    {
+        unsigned long response = ot_reset();
+        bool ok = um_ot_response_ok() && esp_ot_is_valid_response(response);
+
+        ot_data.reset_result = ok ? UM_OT_RESET_OK : UM_OT_RESET_FAILED;
+        if (ok)
+            ESP_LOGI(TAG, "Reset command sent");
+        else
+            ESP_LOGW(TAG, "Reset command failed");
+    }
+
+    /* Снимаем pending последним: HTTP-обработчик ждёт именно этот момент. */
+    ot_data.reset_pending = false;
 }
 
 void ot_callback(unsigned long response, open_therm_response_status_t status)
@@ -589,12 +648,24 @@ void um_opentherm_control_task_handler(void *pvParameter)
     {
         if (!otEnabled)
         {
+            if (reset_requested)
+            {
+                reset_requested = false;
+                ot_data.reset_pending = false;
+                ot_data.reset_result = UM_OT_RESET_FAILED;
+            }
             vTaskDelay(pdMS_TO_TICKS(4000));
             continue;
         }
         um_ot_send_master_status();
         if (um_ot_response_ok())
         {
+            /* Сброс и чтение деталей ошибки — только здесь, в задаче OT. */
+            if (reset_requested)
+                um_ot_process_reset();
+            else
+                um_ot_refresh_faults(false);
+
             um_ot_read_configuration(); // TODO move to other better place
 
             if (!supported_detected)
@@ -786,10 +857,28 @@ um_ot_data_t um_ot_get_data()
     return ot_data;
 }
 
-void um_ot_reset_error()
+esp_err_t um_ot_reset_error(void)
 {
-    needReset = true;
-    ESP_LOGI(TAG, "Reset error flag set");
+    if (!initialized || !otEnabled)
+        return ESP_ERR_INVALID_STATE;
+    if (!ot_data.adapter_success || !ot_data.is_fault)
+        return ESP_ERR_INVALID_STATE;
+    if (reset_requested || ot_data.reset_pending)
+        return ESP_ERR_INVALID_STATE;
+
+    TickType_t now = xTaskGetTickCount();
+    if (last_reset_tick != 0 &&
+        (now - last_reset_tick) < pdMS_TO_TICKS(OT_RESET_COOLDOWN_MS))
+    {
+        ESP_LOGW(TAG, "Reset rejected: cooldown");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ot_data.reset_result = UM_OT_RESET_NONE;
+    ot_data.reset_pending = true;
+    reset_requested = true;
+    ESP_LOGI(TAG, "Reset error queued");
+    return ESP_OK;
 }
 
 void um_ot_set_active(bool state)
@@ -1062,6 +1151,23 @@ static void um_ot_property_add_number_range(cJSON *properties, const char *name,
  *
  * ВНИМАНИЕ! Вызывающий обязан освободить память: free(json_string);
  */
+const char *um_ot_reset_result_str(int result)
+{
+    switch (result)
+    {
+    case UM_OT_RESET_OK:
+        return "ok";
+    case UM_OT_RESET_NO_FAULT:
+        return "no_fault";
+    case UM_OT_RESET_NOT_ALLOWED:
+        return "remote_reset_disabled";
+    case UM_OT_RESET_FAILED:
+        return "failed";
+    default:
+        return "none";
+    }
+}
+
 char *um_ot_get_status_json(void)
 {
     cJSON *root = cJSON_CreateObject();
@@ -1093,6 +1199,15 @@ char *um_ot_get_status_json(void)
     cJSON_AddBoolToObject(root, "dhw_active", ot_data.hot_water_active);
     cJSON_AddBoolToObject(root, "flame_on", ot_data.flame_on);
     cJSON_AddBoolToObject(root, "is_fault", ot_data.is_fault);
+    cJSON_AddBoolToObject(root, "diagnostic", ot_data.diagnostic);
+
+    // Сброс ошибки: доступен только при активной ошибке и разрешении котла
+    bool reset_available = ot_data.adapter_success && ot_data.is_fault &&
+                           ot_data.asf_flags.can_reset;
+    cJSON_AddBoolToObject(root, "reset_available", reset_available);
+    cJSON_AddBoolToObject(root, "reset_pending", ot_data.reset_pending);
+    cJSON_AddStringToObject(root, "reset_result",
+                            um_ot_reset_result_str(ot_data.reset_result));
 
     // Температуры
     cJSON_AddNumberToObject(root, "boiler_temperature", ot_data.boiler_temperature);
@@ -1107,7 +1222,7 @@ char *um_ot_get_status_json(void)
     cJSON_AddNumberToObject(root, "pressure", ot_data.pressure);
     cJSON_AddNumberToObject(root, "flow_rate", ot_data.flow_rate);
     cJSON_AddNumberToObject(root, "flow_rate_ch2", ot_data.flow_rate_ch2);
-    cJSON_AddNumberToObject(root, "fault_code", ot_data.fault_code);
+    cJSON_AddNumberToObject(root, "fault_code", (uint8_t)ot_data.fault_code);
 
     // Конфигурация котла (что поддерживает)
     cJSON *config = cJSON_CreateObject();
@@ -1154,13 +1269,15 @@ char *um_ot_get_status_json(void)
         cJSON *faults = cJSON_CreateObject();
         if (faults)
         {
+            cJSON_AddBoolToObject(faults, "active", true);
+            cJSON_AddBoolToObject(faults, "diagnostic", ot_data.diagnostic);
             cJSON_AddBoolToObject(faults, "service_request", ot_data.asf_flags.is_service_request);
             cJSON_AddBoolToObject(faults, "can_reset", ot_data.asf_flags.can_reset);
             cJSON_AddBoolToObject(faults, "low_water_pressure", ot_data.asf_flags.is_low_water_press);
             cJSON_AddBoolToObject(faults, "gas_flame_fault", ot_data.asf_flags.is_gas_flame_fault);
             cJSON_AddBoolToObject(faults, "air_pressure_fault", ot_data.asf_flags.is_air_press_fault);
             cJSON_AddBoolToObject(faults, "water_over_temp", ot_data.asf_flags.is_water_over_temp);
-            cJSON_AddNumberToObject(faults, "oem_fault_code", ot_data.asf_flags.fault_code);
+            cJSON_AddNumberToObject(faults, "oem_fault_code", (uint8_t)ot_data.asf_flags.fault_code);
             cJSON_AddNumberToObject(faults, "oem_diagnostic_code", ot_data.asf_flags.diag_code);
             cJSON_AddItemToObject(root, "faults", faults);
         }

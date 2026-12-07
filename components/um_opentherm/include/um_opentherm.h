@@ -45,6 +45,7 @@ typedef struct
 
     float modulation;
     bool is_fault;
+    bool diagnostic; // diagnostic indication (ID 0, SlaveStatus bit 6)
     int fault_code;
     float return_temperature;
     float dhw_temperature;
@@ -66,6 +67,9 @@ typedef struct
     esp_ot_asf_flags_t asf_flags;
     esp_ot_slave_config_t slave_config;
     um_ot_supported_t supported;
+
+    bool reset_pending; // запрос на сброс ошибки принят задачей OT
+    int reset_result;   // результат последнего сброса (см. um_ot_reset_result_t)
 
 } um_ot_data_t;
 
@@ -99,7 +103,27 @@ esp_err_t um_ot_set_ch_en(bool state);
 
 esp_err_t um_ot_set_dhw_en(bool state);
 
-void um_ot_reset_error();
+/** Результаты сброса ошибки котла (ID 4, remote reset). */
+typedef enum
+{
+    UM_OT_RESET_NONE = 0,      // сброс ещё не запрашивался
+    UM_OT_RESET_OK,            // команда отправлена и подтверждена котлом
+    UM_OT_RESET_NO_FAULT,      // активной ошибки уже нет
+    UM_OT_RESET_NOT_ALLOWED,   // котёл запрещает удалённый сброс
+    UM_OT_RESET_FAILED         // нет ответа / ошибка обмена
+} um_ot_reset_result_t;
+
+/** Строковое имя результата сброса для JSON/логов. */
+const char *um_ot_reset_result_str(int result);
+
+/**
+ * @brief Запросить сброс ошибки котла.
+ *
+ * Команда только ставится в очередь: обмен по шине выполняет задача OT,
+ * чтобы не конфликтовать с остальными запросами. Результат — в
+ * um_ot_get_data().reset_result.
+ */
+esp_err_t um_ot_reset_error(void);
 
 void um_ot_set_ch2(bool active);
 

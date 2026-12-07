@@ -707,3 +707,31 @@ POST /api/state
 (для записываемых свойств с диапазоном) и `unit`. Поля верхнего уровня
 сохранены для обратной совместимости. Доступность и формат описаны в
 `components/um_opentherm/README.md`.
+
+## Сброс ошибки котла
+
+```http
+POST /api/opentherm/reset
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{}
+```
+
+Команда выполняется задачей OpenTherm (не HTTP-задачей), поэтому не
+конфликтует с остальным обменом по шине. Ответ:
+
+```json
+{
+  "success": true,
+  "data": {
+    "reset_sent": true,
+    "pending": false,
+    "reason": "ok"
+  }
+}
+```
+
+`reason`: `ok`, `no_fault`, `remote_reset_disabled`, `failed`. Endpoint
+доступен только локально (Bearer-токен); peer-устройствам он запрещён,
+при этом peer-управление CH/DHW через `/api/settings` продолжает работать.

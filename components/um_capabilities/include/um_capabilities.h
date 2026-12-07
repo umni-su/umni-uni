@@ -65,6 +65,9 @@ extern "C"
         UM_CAP_OUT7,
         UM_CAP_OUT8,
 
+        // Scheduler
+        UM_CAP_CRON,
+
         UM_CAP_MAX,
         UM_CAP_COUNT = UM_CAP_MAX
     } um_capability_t;

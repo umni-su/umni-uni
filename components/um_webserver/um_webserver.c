@@ -356,6 +356,10 @@ esp_err_t um_webserver_base_get_handler(
             err_msg = "Feature disabled";
         else if (ret == ESP_ERR_NO_MEM)
             err_msg = "Out of memory";
+        else if (ret == ESP_ERR_INVALID_STATE)
+            err_msg = "Invalid state";
+        else if (ret == ESP_ERR_TIMEOUT)
+            err_msg = "Timeout";
 
         cJSON_AddStringToObject(root, "error", err_msg);
     }
@@ -572,6 +576,10 @@ static esp_err_t base_post_handler_from(
             err_msg = "Invalid peer response";
         else if (ret == ESP_ERR_NO_MEM)
             err_msg = "Out of memory";
+        else if (ret == ESP_ERR_INVALID_STATE)
+            err_msg = "Invalid state";
+        else if (ret == ESP_ERR_TIMEOUT)
+            err_msg = "Timeout";
 
         cJSON_AddStringToObject(root, "error", err_msg);
     }
@@ -870,6 +878,41 @@ static esp_err_t um_webserver_beep_handler(httpd_req_t *req, cJSON *input, cJSON
     *output = NULL;
     return ESP_OK;
 }
+
+#if UM_FEATURE_ENABLED(OPENTHERM)
+static esp_err_t um_webserver_opentherm_reset_handler(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+    (void)req;
+    (void)input;
+
+    esp_err_t err = um_ot_reset_error();
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    /* Сброс выполняет задача OT (один обмен по шине). Ждём результат,
+     * чтобы ответ был понятен без дополнительного опроса /api/state. */
+    for (int i = 0; i < 60 && um_ot_get_data().reset_pending; i++)
+    {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    um_ot_data_t data = um_ot_get_data();
+    cJSON *result = cJSON_CreateObject();
+    if (result == NULL)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+
+    cJSON_AddBoolToObject(result, "reset_sent", data.reset_result == UM_OT_RESET_OK);
+    cJSON_AddBoolToObject(result, "pending", data.reset_pending);
+    cJSON_AddStringToObject(result, "reason",
+                            um_ot_reset_result_str(data.reset_result));
+    *output = result;
+    return ESP_OK;
+}
+#endif // UM_FEATURE_ENABLED(OPENTHERM)
 
 static esp_err_t um_webserver_state_handler(httpd_req_t *req, cJSON *input, cJSON **output)
 {
@@ -2756,6 +2799,9 @@ esp_err_t um_webserver_start(void)
     um_webserver_register_post("/api/switch", um_webserver_on_off_handler);
     um_webserver_register_post("/api/login", um_webserver_login_handler);
     um_webserver_register_post("/api/beep", um_webserver_beep_handler);
+#if UM_FEATURE_ENABLED(OPENTHERM)
+    um_webserver_register_post("/api/opentherm/reset", um_webserver_opentherm_reset_handler);
+#endif
     um_webserver_register_post("/api/settings", um_webserver_save_settings_handler);
     um_webserver_register_post("/api/state", um_webserver_state_handler);
     um_webserver_register_post("/api/configuration", um_webserver_configuration_handler);
