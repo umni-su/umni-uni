@@ -527,6 +527,16 @@ static void um_log_writer_task(void *arg)
         {
             continue;
         }
+
+        portENTER_CRITICAL(&s_ring_lock);
+        bool has_pending = (s_seq > s_flushed_seq) || (s_dup_count > 0);
+        portEXIT_CRITICAL(&s_ring_lock);
+        if (!has_pending)
+        {
+            xSemaphoreGive(s_file_mutex);
+            continue;
+        }
+
         FILE *f = fopen(UM_LOG_PATH_NEW, "a");
         if (f != NULL)
         {
@@ -694,6 +704,35 @@ esp_err_t um_log_clear(void)
 #endif
     return ESP_OK;
 }
+#if UM_FEATURE_ENABLED(LOG)
+static cJSON *um_log_line_to_json(const char *line, const um_log_parsed_t *p)
+{
+    char level[2] = {p->level, '\0'};
+    char tag[24];
+    size_t tag_len = p->tag_len < sizeof(tag) - 1 ? p->tag_len : sizeof(tag) - 1;
+    memcpy(tag, p->tag, tag_len);
+    tag[tag_len] = '\0';
+
+    cJSON *item = cJSON_CreateObject();
+    if (item == NULL)
+    {
+        return NULL;
+    }
+
+    cJSON *lvl = cJSON_AddStringToObject(item, "level", level);
+    cJSON *ts = cJSON_AddNumberToObject(item, "ts_ms", (double)p->ts_ms);
+    cJSON *tg = cJSON_AddStringToObject(item, "tag", tag);
+    cJSON *ms = cJSON_AddStringToObject(item, "msg", p->msg);
+    if (lvl == NULL || ts == NULL || tg == NULL || ms == NULL)
+    {
+        cJSON_Delete(item);
+        return NULL;
+    }
+
+    return item;
+}
+#endif // UM_FEATURE_ENABLED(LOG)
+
 cJSON *um_log_to_json(uint16_t limit, esp_log_level_t min_level)
 {
 #if UM_FEATURE_ENABLED(LOG)
@@ -744,24 +783,9 @@ cJSON *um_log_to_json(uint16_t limit, esp_log_level_t min_level)
         {
             continue;
         }
-        char level[2] = {p.level, '\0'};
-        char tag[24];
-        size_t tag_len = p.tag_len < sizeof(tag) - 1 ? p.tag_len : sizeof(tag) - 1;
-        memcpy(tag, p.tag, tag_len);
-        tag[tag_len] = '\0';
-        cJSON *item = cJSON_CreateObject();
+        cJSON *item = um_log_line_to_json(line, &p);
         if (item == NULL)
         {
-            break;
-        }
-        cJSON *lvl = cJSON_AddStringToObject(item, "level", level);
-        cJSON *ts = cJSON_AddNumberToObject(item, "ts_ms", (double)p.ts_ms);
-        cJSON *tg = cJSON_AddStringToObject(item, "tag", tag);
-        cJSON *ms = cJSON_AddStringToObject(item, "msg", p.msg);
-        cJSON *rw = cJSON_AddStringToObject(item, "raw", line);
-        if (lvl == NULL || ts == NULL || tg == NULL || ms == NULL || rw == NULL)
-        {
-            cJSON_Delete(item);
             break;
         }
         cJSON_AddItemToArray(lines, item);
@@ -782,5 +806,120 @@ cJSON *um_log_to_json(uint16_t limit, esp_log_level_t min_level)
         cJSON_AddStringToObject(root, "error", "LOG feature disabled");
     }
     return root;
+#endif
+}
+
+esp_err_t um_log_stream_json(uint16_t limit, esp_log_level_t min_level,
+                             um_log_emit_cb_t emit, void *ctx)
+{
+    if (emit == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+#if UM_FEATURE_ENABLED(LOG)
+    if (limit == 0 || limit > UM_LOG_SLOTS)
+    {
+        limit = UM_LOG_SLOTS;
+    }
+    if (min_level < ESP_LOG_ERROR)
+    {
+        min_level = ESP_LOG_ERROR;
+    }
+    if (min_level > ESP_LOG_INFO)
+    {
+        min_level = ESP_LOG_INFO;
+    }
+
+    static const char prefix[] = "{\"lines\":[";
+    esp_err_t err = emit(ctx, prefix, sizeof(prefix) - 1);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    uint32_t target;
+    portENTER_CRITICAL(&s_ring_lock);
+    target = s_seq;
+    portEXIT_CRITICAL(&s_ring_lock);
+
+    uint16_t shown = 0;
+    bool first = true;
+    for (uint32_t n = target; n > 0 && shown < limit; n--)
+    {
+        char line[UM_LOG_LINE_MAX];
+        size_t len = 0;
+        portENTER_CRITICAL(&s_ring_lock);
+        um_log_rec_t *rec = &s_ring[n % UM_LOG_SLOTS];
+        if (rec->seq == n && rec->len > 0)
+        {
+            len = rec->len;
+            memcpy(line, rec->line, len);
+            line[len] = '\0';
+        }
+        portEXIT_CRITICAL(&s_ring_lock);
+        if (len == 0)
+        {
+            continue;
+        }
+
+        um_log_parsed_t p;
+        if (!um_log_parse(line, &p) || p.level_num > (uint8_t)min_level)
+        {
+            continue;
+        }
+
+        cJSON *item = um_log_line_to_json(line, &p);
+        if (item == NULL)
+        {
+            continue;
+        }
+        char *json = cJSON_PrintUnformatted(item);
+        cJSON_Delete(item);
+        if (json == NULL)
+        {
+            continue;
+        }
+
+        if (!first)
+        {
+            err = emit(ctx, ",", 1);
+            if (err != ESP_OK)
+            {
+                free(json);
+                return err;
+            }
+        }
+
+        err = emit(ctx, json, strlen(json));
+        free(json);
+        if (err != ESP_OK)
+        {
+            return err;
+        }
+
+        first = false;
+        shown++;
+    }
+
+    uint32_t total = 0, dropped = 0, errors = 0;
+    um_log_stats(&total, &dropped, &errors);
+    char tail[96];
+    int tail_len = snprintf(tail, sizeof(tail),
+                            "],\"count\":%u,\"total\":%lu,\"dropped\":%lu,\"write_errors\":%lu}",
+                            (unsigned)shown,
+                            (unsigned long)total,
+                            (unsigned long)dropped,
+                            (unsigned long)errors);
+    if (tail_len < 0)
+    {
+        return ESP_FAIL;
+    }
+    size_t send_len = (size_t)tail_len < sizeof(tail) ? (size_t)tail_len : sizeof(tail) - 1;
+    return emit(ctx, tail, send_len);
+#else
+    static const char empty[] =
+        "{\"lines\":[],\"count\":0,\"total\":0,\"dropped\":0,\"write_errors\":0}";
+    return emit(ctx, empty, sizeof(empty) - 1);
 #endif
 }

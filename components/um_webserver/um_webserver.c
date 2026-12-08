@@ -229,7 +229,7 @@ static esp_err_t base_post_handler_from(httpd_req_t *req,
                                         esp_err_t (*process_data)(httpd_req_t *, cJSON *, cJSON **),
                                         char *prefetched, size_t prefetched_len);
 
-static esp_err_t get_wrapper(httpd_req_t *req)
+static esp_err_t authorize_get_request(httpd_req_t *req)
 {
     um_auth_ctx_t actx = {.kind = UM_AUTH_NONE};
     bool local = (strcmp(req->uri, "/api/login") == 0) || check_auth(req);
@@ -251,6 +251,17 @@ static esp_err_t get_wrapper(httpd_req_t *req)
 
     if (!local)
         return send_unauthorized(req);
+
+    return ESP_OK;
+}
+
+static esp_err_t get_wrapper(httpd_req_t *req)
+{
+    esp_err_t auth = authorize_get_request(req);
+    if (auth != ESP_OK)
+    {
+        return auth;
+    }
 
     get_ctx_t *ctx = (get_ctx_t *)req->user_ctx;
     return um_webserver_base_get_handler(req, ctx->get_data);
@@ -378,6 +389,8 @@ esp_err_t um_webserver_base_get_handler(
     }
     else
     {
+        ESP_LOGE(REST_TAG, "JSON print failed for %s, heap=%u",
+                 req->uri, (unsigned)esp_get_free_heap_size());
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "JSON error");
         http_ret = ESP_FAIL;
     }
@@ -599,6 +612,8 @@ static esp_err_t base_post_handler_from(
     }
     else
     {
+        ESP_LOGE(REST_TAG, "JSON print failed for %s, heap=%u",
+                 req->uri, (unsigned)esp_get_free_heap_size());
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "JSON error");
         http_ret = ESP_FAIL;
     }
@@ -619,8 +634,19 @@ esp_err_t um_webserver_base_post_handler(
 }
 
 #if UM_FEATURE_ENABLED(LOG)
-static esp_err_t um_webserver_get_log(httpd_req_t *req, cJSON **data)
+static esp_err_t um_log_http_emit(void *ctx, const char *data, size_t len)
 {
+    return httpd_resp_send_chunk((httpd_req_t *)ctx, data, len);
+}
+
+static esp_err_t um_webserver_log_handler(httpd_req_t *req)
+{
+    esp_err_t auth = authorize_get_request(req);
+    if (auth != ESP_OK)
+    {
+        return auth;
+    }
+
     uint16_t limit = 50;
     esp_log_level_t min_level = ESP_LOG_INFO;
 
@@ -630,7 +656,8 @@ static esp_err_t um_webserver_get_log(httpd_req_t *req, cJSON **data)
         char *query = malloc(query_len + 1);
         if (query == NULL)
         {
-            return ESP_ERR_NO_MEM;
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No memory");
+            return ESP_FAIL;
         }
         if (httpd_req_get_url_query_str(req, query, query_len + 1) == ESP_OK)
         {
@@ -658,8 +685,24 @@ static esp_err_t um_webserver_get_log(httpd_req_t *req, cJSON **data)
         free(query);
     }
 
-    *data = um_log_to_json(limit, min_level);
-    return *data != NULL ? ESP_OK : ESP_ERR_NO_MEM;
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr_chunk(req, "{\"success\":true,\"data\":");
+    if (err == ESP_OK)
+    {
+        err = um_log_stream_json(limit, min_level, um_log_http_emit, req);
+    }
+    if (err == ESP_OK)
+    {
+        err = httpd_resp_sendstr_chunk(req, "}");
+    }
+    httpd_resp_sendstr_chunk(req, NULL);
+
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(REST_TAG, "Failed to stream log: %s", esp_err_to_name(err));
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 static esp_err_t um_webserver_delete_log(httpd_req_t *req, cJSON **data)
@@ -2999,7 +3042,12 @@ esp_err_t um_webserver_start(void)
     um_webserver_register_post("/api/configuration", um_webserver_configuration_handler);
     um_webserver_register_get("/api/configuration", um_webserver_get_configuration);
 #if UM_FEATURE_ENABLED(LOG)
-    um_webserver_register_get("/api/log", um_webserver_get_log);
+    httpd_uri_t log_uri = {
+        .uri = "/api/log",
+        .method = HTTP_GET,
+        .handler = um_webserver_log_handler,
+        .user_ctx = NULL};
+    httpd_register_uri_handler(server, &log_uri);
     um_webserver_register_delete("/api/log", um_webserver_delete_log);
 #endif
     um_webserver_register_get("/api/wifi/scan", um_webserver_get_wifi_networks);

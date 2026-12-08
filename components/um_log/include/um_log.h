@@ -14,6 +14,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include "esp_err.h"
 #include "esp_log.h"
 #include "cJSON.h"
@@ -48,6 +49,31 @@ esp_err_t um_log_init(void);
  * @return cJSON*   корневой объект, нужно освободить через cJSON_Delete()
  */
 cJSON *um_log_to_json(uint16_t limit, esp_log_level_t min_level);
+
+/**
+ * @brief Колбэк для потоковой отдачи журнала.
+ *
+ * @param ctx  пользовательский контекст
+ * @param data указатель на данные
+ * @param len  длина данных
+ * @return ESP_OK при успехе, иначе ошибку
+ */
+typedef esp_err_t (*um_log_emit_cb_t)(void *ctx, const char *data, size_t len);
+
+/**
+ * @brief Потоково отдать журнал в формате JSON.
+ *
+ * Не строит дерево cJSON на весь ответ: каждая запись сериализуется
+ * отдельно и сразу отдаётся через emit. Подходит для HTTP chunked response.
+ *
+ * @param limit     максимум записей (0 или > UM_LOG_SLOTS => UM_LOG_SLOTS)
+ * @param min_level минимальный уровень: ESP_LOG_ERROR / WARN / INFO
+ * @param emit      колбэк отправки куска данных
+ * @param ctx       контекст колбэка
+ * @return ESP_OK при успехе
+ */
+esp_err_t um_log_stream_json(uint16_t limit, esp_log_level_t min_level,
+                             um_log_emit_cb_t emit, void *ctx);
 
 /**
  * @brief Очистить кольцо и оба файла журнала
