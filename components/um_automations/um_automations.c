@@ -38,6 +38,7 @@ static const char *TAG = "um_automations";
 
 /* ---- состояние модуля ---- */
 static um_automation_rule_t s_rules[UM_AUTOMATIONS_MAX_RULES];
+static um_automation_rule_t s_tx_rules[UM_AUTOMATIONS_MAX_RULES];
 static uint8_t s_rule_count = 0;
 
 /* Компактная таблица ID peer-ов. Индекс 0 зарезервирован за локальным устройством. */
@@ -522,15 +523,15 @@ static void actions_to_json(cJSON *arr, const um_automation_action_t *actions, u
     }
 }
 
-static cJSON *build_rules_json_locked(void)
+static cJSON *build_rules_json(const um_automation_rule_t *rules, uint8_t count)
 {
     cJSON *root = cJSON_CreateArray();
     if (!root)
         return NULL;
 
-    for (uint8_t i = 0; i < s_rule_count; i++)
+    for (uint8_t i = 0; i < count; i++)
     {
-        const um_automation_rule_t *r = &s_rules[i];
+        const um_automation_rule_t *r = &rules[i];
         cJSON *obj = cJSON_CreateObject();
         if (!obj)
             continue;
@@ -1145,19 +1146,12 @@ esp_err_t um_automations_reload(void)
     return ESP_OK;
 }
 
-esp_err_t um_automations_save(void)
+static esp_err_t write_rules_json(const um_automation_rule_t *rules, uint8_t count)
 {
-    if (!s_lock)
-        return ESP_ERR_INVALID_STATE;
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
-        return ESP_ERR_TIMEOUT;
-
-    cJSON *root = build_rules_json_locked();
-    uint8_t count = s_rule_count;
-    xSemaphoreGive(s_lock);
-
+    cJSON *root = build_rules_json(rules, count);
     if (!root)
         return ESP_ERR_NO_MEM;
+
     char *json_str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json_str)
@@ -1165,10 +1159,23 @@ esp_err_t um_automations_save(void)
 
     esp_err_t err = um_storage_write_json(AUTOMATIONS_FILE, json_str);
     free(json_str);
+
     if (err == ESP_OK)
         ESP_LOGI(TAG, "Saved %d rules", count);
     else
         ESP_LOGE(TAG, "Failed to write automations file: %s", esp_err_to_name(err));
+    return err;
+}
+
+esp_err_t um_automations_save(void)
+{
+    if (!s_lock)
+        return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
+    esp_err_t err = write_rules_json(s_rules, s_rule_count);
+    xSemaphoreGive(s_lock);
     return err;
 }
 
@@ -1179,6 +1186,14 @@ esp_err_t um_automations_add_rule(cJSON *rule_json)
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
         return ESP_ERR_TIMEOUT;
 
+    um_automation_rule_t rule;
+    esp_err_t err = parse_rule(rule_json, &rule);
+    if (err != ESP_OK)
+    {
+        xSemaphoreGive(s_lock);
+        return err;
+    }
+
     if (s_rule_count >= UM_AUTOMATIONS_MAX_RULES)
     {
         xSemaphoreGive(s_lock);
@@ -1186,50 +1201,26 @@ esp_err_t um_automations_add_rule(cJSON *rule_json)
         return ESP_ERR_NO_MEM;
     }
 
-    um_automation_rule_t rule;
-    esp_err_t err = parse_rule(rule_json, &rule);
+    um_automation_rule_t *next = s_tx_rules;
+    memcpy(next, s_rules, sizeof(s_tx_rules));
+    if (rule.id == 0)
+        rule.id = next_rule_id_locked();
+    uint8_t count = s_rule_count + 1;
+    next[s_rule_count] = rule;
+
+    err = write_rules_json(next, count);
     if (err == ESP_OK)
     {
-        if (rule.id == 0)
-            rule.id = next_rule_id_locked();
-        uint8_t idx = s_rule_count++;
-        s_rules[idx] = rule;
-        clear_rule_state(idx);
+        memcpy(s_rules, next, sizeof(s_rules));
+        s_rule_count = count;
+        clear_rule_state(count - 1);
     }
-    xSemaphoreGive(s_lock);
 
-    if (err != ESP_OK)
-        return err;
-    return um_automations_save();
+    xSemaphoreGive(s_lock);
+    return err;
 }
 
 esp_err_t um_automations_remove_rule(uint32_t id)
-{
-    if (!s_lock)
-        return ESP_ERR_INVALID_STATE;
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
-        return ESP_ERR_TIMEOUT;
-
-    bool found = false;
-    for (uint8_t i = 0; i < s_rule_count; i++)
-    {
-        if (s_rules[i].id != id)
-            continue;
-        for (uint8_t j = i; j + 1 < s_rule_count; j++)
-            s_rules[j] = s_rules[j + 1];
-        s_rule_count--;
-        clear_all_state();
-        found = true;
-        break;
-    }
-    xSemaphoreGive(s_lock);
-
-    if (!found)
-        return ESP_ERR_NOT_FOUND;
-    return um_automations_save();
-}
-
-esp_err_t um_automations_update_rule(uint32_t id, cJSON *rule_json)
 {
     if (!s_lock)
         return ESP_ERR_INVALID_STATE;
@@ -1251,23 +1242,75 @@ esp_err_t um_automations_update_rule(uint32_t id, cJSON *rule_json)
         return ESP_ERR_NOT_FOUND;
     }
 
-    um_automation_rule_t rule;
-    esp_err_t err = parse_rule(rule_json, &rule);
+    um_automation_rule_t *next = s_tx_rules;
+    memcpy(next, s_rules, sizeof(s_tx_rules));
+    for (uint8_t j = (uint8_t)target; j + 1 < s_rule_count; j++)
+        next[j] = next[j + 1];
+    uint8_t count = s_rule_count - 1;
+    memset(&next[count], 0, sizeof(next[count]));
+
+    esp_err_t err = write_rules_json(next, count);
     if (err == ESP_OK)
     {
-        /* PUT без поля active не должен случайно включить выключенное правило */
-        cJSON *active = cJSON_GetObjectItem(rule_json, "active");
-        if (!cJSON_IsBool(active) && !cJSON_IsNumber(active))
-            rule.active = s_rules[target].active;
-        rule.id = id;
-        s_rules[target] = rule;
+        memcpy(s_rules, next, sizeof(s_rules));
+        s_rule_count = count;
+        clear_all_state();
+        ESP_LOGI(TAG, "Rule %u removed", id);
+    }
+
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
+esp_err_t um_automations_update_rule(uint32_t id, cJSON *rule_json)
+{
+    if (!s_lock)
+        return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
+    um_automation_rule_t rule;
+    esp_err_t err = parse_rule(rule_json, &rule);
+    if (err != ESP_OK)
+    {
+        xSemaphoreGive(s_lock);
+        return err;
+    }
+
+    int8_t target = -1;
+    for (uint8_t i = 0; i < s_rule_count; i++)
+    {
+        if (s_rules[i].id == id)
+        {
+            target = (int8_t)i;
+            break;
+        }
+    }
+    if (target < 0)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    /* PUT без поля active не должен случайно включить выключенное правило */
+    cJSON *active = cJSON_GetObjectItem(rule_json, "active");
+    if (!cJSON_IsBool(active) && !cJSON_IsNumber(active))
+        rule.active = s_rules[target].active;
+    rule.id = id;
+
+    um_automation_rule_t *next = s_tx_rules;
+    memcpy(next, s_rules, sizeof(s_tx_rules));
+    next[target] = rule;
+
+    err = write_rules_json(next, s_rule_count);
+    if (err == ESP_OK)
+    {
+        memcpy(s_rules, next, sizeof(s_rules));
         clear_rule_state((uint8_t)target);
     }
-    xSemaphoreGive(s_lock);
 
-    if (err != ESP_OK)
-        return err;
-    return um_automations_save();
+    xSemaphoreGive(s_lock);
+    return err;
 }
 
 esp_err_t um_automations_set_rule_active(uint32_t id, bool active)
@@ -1292,13 +1335,21 @@ esp_err_t um_automations_set_rule_active(uint32_t id, bool active)
         return ESP_ERR_NOT_FOUND;
     }
 
-    s_rules[target].active = active;
-    /* При смене активности старое состояние условия больше недействительно */
-    clear_rule_state((uint8_t)target);
-    xSemaphoreGive(s_lock);
+    um_automation_rule_t *next = s_tx_rules;
+    memcpy(next, s_rules, sizeof(s_tx_rules));
+    next[target].active = active;
 
-    ESP_LOGI(TAG, "Rule %u %s", id, active ? "activated" : "deactivated");
-    return um_automations_save();
+    esp_err_t err = write_rules_json(next, s_rule_count);
+    if (err == ESP_OK)
+    {
+        memcpy(s_rules, next, sizeof(s_rules));
+        /* При смене активности старое состояние условия больше недействительно */
+        clear_rule_state((uint8_t)target);
+        ESP_LOGI(TAG, "Rule %u %s", id, active ? "activated" : "deactivated");
+    }
+
+    xSemaphoreGive(s_lock);
+    return err;
 }
 
 char *um_automations_get_config_json(void)
@@ -1307,7 +1358,7 @@ char *um_automations_get_config_json(void)
         return NULL;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
         return NULL;
-    cJSON *root = build_rules_json_locked();
+    cJSON *root = build_rules_json(s_rules, s_rule_count);
     xSemaphoreGive(s_lock);
     if (!root)
         return NULL;

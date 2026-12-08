@@ -11,6 +11,7 @@
 #include "esp_sntp.h"
 #include "time.h"
 #include "um_capabilities.h"
+#include "um_storage.h"
 #include "mdns.h"
 
 #define DEVICE_NAME_PREFIX "umni-"
@@ -405,6 +406,24 @@ esp_err_t um_helpers_get_systeminfo(cJSON **data)
 
     cJSON_AddItemToObject(systeminfo, "networks", networks);
     cJSON_AddItemToObject(systeminfo, "heap", heap);
+
+    // Информация о SPIFFS (байты, проценты считает UI)
+    size_t storage_total = 0;
+    size_t storage_used = 0;
+    if (um_storage_get_info(NULL, &storage_total, &storage_used) == ESP_OK)
+    {
+        cJSON *storage = cJSON_CreateObject();
+        if (storage)
+        {
+            cJSON_AddNumberToObject(storage, "total", (double)storage_total);
+            cJSON_AddNumberToObject(storage, "used", (double)storage_used);
+            cJSON_AddNumberToObject(storage, "free",
+                                    (double)(storage_total > storage_used
+                                                 ? storage_total - storage_used
+                                                 : 0));
+            cJSON_AddItemToObject(systeminfo, "storage", storage);
+        }
+    }
 
     *data = systeminfo;
 

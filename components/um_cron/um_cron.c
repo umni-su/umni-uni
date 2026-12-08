@@ -71,6 +71,7 @@ typedef struct
 } um_cron_rule_t;
 
 static um_cron_rule_t s_rules[UM_CRON_MAX_RULES];
+static um_cron_rule_t s_tx_rules[UM_CRON_MAX_RULES];
 static uint8_t s_rule_count = 0;
 static SemaphoreHandle_t s_lock = NULL;
 static TaskHandle_t s_task = NULL;
@@ -694,15 +695,15 @@ static cJSON *build_actions_json_locked(const um_cron_rule_t *rule)
     return obj;
 }
 
-static cJSON *build_rules_json_locked(void)
+static cJSON *build_rules_json(const um_cron_rule_t *rules, uint8_t count)
 {
     cJSON *root = cJSON_CreateArray();
     if (!root)
         return NULL;
 
-    for (uint8_t i = 0; i < s_rule_count; i++)
+    for (uint8_t i = 0; i < count; i++)
     {
-        const um_cron_rule_t *rule = &s_rules[i];
+        const um_cron_rule_t *rule = &rules[i];
         cJSON *obj = cJSON_CreateObject();
         if (!obj)
             continue;
@@ -717,12 +718,11 @@ static cJSON *build_rules_json_locked(void)
     return root;
 }
 
-static esp_err_t apply_config(cJSON *root)
+static esp_err_t parse_config(cJSON *root, um_cron_rule_t *tmp, uint8_t *out_count)
 {
     if (!cJSON_IsArray(root))
         return ESP_ERR_INVALID_ARG;
 
-    um_cron_rule_t tmp[UM_CRON_MAX_RULES];
     uint8_t count = 0;
     int size = cJSON_GetArraySize(root);
     if (size > UM_CRON_MAX_RULES)
@@ -742,9 +742,24 @@ static esp_err_t apply_config(cJSON *root)
         tmp[count++] = rule;
     }
 
+    *out_count = count;
+    return ESP_OK;
+}
+
+static esp_err_t apply_config(cJSON *root)
+{
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
         return ESP_ERR_TIMEOUT;
-    memcpy(s_rules, tmp, sizeof(tmp));
+
+    uint8_t count = 0;
+    esp_err_t err = parse_config(root, s_tx_rules, &count);
+    if (err != ESP_OK)
+    {
+        xSemaphoreGive(s_lock);
+        return err;
+    }
+
+    memcpy(s_rules, s_tx_rules, sizeof(s_rules));
     s_rule_count = count;
     s_skip_minute = true;
     xSemaphoreGive(s_lock);
@@ -829,16 +844,9 @@ esp_err_t um_cron_reload(void)
     return load_rules_from_file();
 }
 
-esp_err_t um_cron_save(void)
+static esp_err_t write_rules_json(const um_cron_rule_t *rules, uint8_t count)
 {
-    if (!s_lock)
-        return ESP_ERR_INVALID_STATE;
-
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
-        return ESP_ERR_TIMEOUT;
-    cJSON *root = build_rules_json_locked();
-    xSemaphoreGive(s_lock);
-
+    cJSON *root = build_rules_json(rules, count);
     if (!root)
         return ESP_ERR_NO_MEM;
 
@@ -855,14 +863,46 @@ esp_err_t um_cron_save(void)
     return err;
 }
 
+esp_err_t um_cron_save(void)
+{
+    if (!s_lock)
+        return ESP_ERR_INVALID_STATE;
+
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+    esp_err_t err = write_rules_json(s_rules, s_rule_count);
+    xSemaphoreGive(s_lock);
+
+    return err;
+}
+
 esp_err_t um_cron_set_config(cJSON *root)
 {
     if (!s_lock)
         return ESP_ERR_INVALID_STATE;
-    esp_err_t err = apply_config(root);
+
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
+    uint8_t count = 0;
+    esp_err_t err = parse_config(root, s_tx_rules, &count);
     if (err != ESP_OK)
+    {
+        xSemaphoreGive(s_lock);
         return err;
-    return um_cron_save();
+    }
+
+    err = write_rules_json(s_tx_rules, count);
+    if (err == ESP_OK)
+    {
+        memcpy(s_rules, s_tx_rules, sizeof(s_rules));
+        s_rule_count = count;
+        s_skip_minute = true;
+        ESP_LOGI(TAG, "Applied %d cron rule(s)", count);
+    }
+
+    xSemaphoreGive(s_lock);
+    return err;
 }
 
 char *um_cron_get_config_json(void)
@@ -872,7 +912,7 @@ char *um_cron_get_config_json(void)
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
         return NULL;
-    cJSON *root = build_rules_json_locked();
+    cJSON *root = build_rules_json(s_rules, s_rule_count);
     xSemaphoreGive(s_lock);
 
     if (!root)

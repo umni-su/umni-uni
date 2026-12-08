@@ -19,7 +19,7 @@
 
 // Тайминги (в миллисекундах)
 #define OT_KEEPALIVE_INTERVAL_MS 200       // Keep-alive каждые 500 мс
-#define OT_SENSOR_READ_INTERVAL_MS 60000   // Сенсоры каждые 60 секунд
+#define OT_STATUS_PRINT_INTERVAL_MS 300000 // Полный статус в лог раз в 5 минут
 #define OT_CONFIG_READ_INTERVAL_MS 3600000 // Конфигурация каждый час
 #define OT_MAIN_LOOP_DELAY_MS 300          // Основная задержка цикла
 #define OT_ERROR_RETRY_DELAY_MS 5000       // Задержка при ошибке
@@ -382,20 +382,12 @@ static bool um_ot_send_master_status(void)
 
     if (resp_status == OT_STATUS_SUCCESS && esp_ot_is_valid_response(response))
     {
-        um_ot_read_slave_configuration();
-        vTaskDelay(pdMS_TO_TICKS(50));
         // Связь установлена
         if (!communication_established)
         {
             communication_established = true;
             ot_data.adapter_success = true;
             ESP_LOGI(TAG, "Communication with boiler established");
-
-            // for (int i = 0; i < 3; i++)
-            //{
-            // um_ot_read_slave_configuration();
-            // vTaskDelay(pdMS_TO_TICKS(50));
-            //}
         }
         comm_fail_count = 0;
 
@@ -575,18 +567,6 @@ static void um_ot_process_reset(void)
     ot_data.reset_pending = false;
 }
 
-void ot_callback(unsigned long response, open_therm_response_status_t status)
-{
-    if (status == OT_STATUS_SUCCESS)
-    {
-        ESP_LOGI(TAG, "Response OK: 0x%08lX", response);
-    }
-    else
-    {
-        ESP_LOGW(TAG, "Response status: %d", status);
-    }
-}
-
 void um_ot_update_state_from_nvs()
 {
     um_nvs_get_ot_enabled(&otEnabled);
@@ -620,6 +600,8 @@ void um_opentherm_control_task_handler(void *pvParameter)
     bool config_read_done = false;
     bool last_enabled_state = false;
     TickType_t last_nvs_check_time = xTaskGetTickCount();
+    TickType_t last_config_read = 0;
+    TickType_t last_status_print = 0;
 
     ESP_LOGI(TAG, "OpenTherm control task started");
 
@@ -665,17 +647,28 @@ void um_opentherm_control_task_handler(void *pvParameter)
         um_ot_send_master_status();
         if (um_ot_response_ok())
         {
+            TickType_t now = xTaskGetTickCount();
+
             /* Сброс и чтение деталей ошибки — только здесь, в задаче OT. */
             if (reset_requested)
                 um_ot_process_reset();
             else
                 um_ot_refresh_faults(false);
 
-            um_ot_read_configuration(); // TODO move to other better place
+            /* Паспортные данные котла (версия, поддерживаемые функции) и
+             * границы/мощность читаем один раз и обновляем раз в час.
+             * Раньше это делалось каждый цикл и забивало журнал. */
+            if (!config_read_done ||
+                (now - last_config_read) >= pdMS_TO_TICKS(OT_CONFIG_READ_INTERVAL_MS))
+            {
+                um_ot_read_slave_configuration();
+                um_ot_read_configuration();
+                config_read_done = true;
+                last_config_read = now;
+            }
 
             if (!supported_detected)
             {
-                TickType_t now = xTaskGetTickCount();
                 if (last_detect_attempt == 0 ||
                     (now - last_detect_attempt) >= pdMS_TO_TICKS(30000))
                 {
@@ -715,8 +708,16 @@ void um_opentherm_control_task_handler(void *pvParameter)
                 break;
             case 5:
                 ot_data.outside_temperature = esp_ot_get_outside_temperature();
-                um_ot_print_sensor_status();
                 break;
+            }
+
+            /* Полный статус в журнал — не чаще раза в 5 минут.
+             * Актуальные значения всегда доступны через REST /api/state. */
+            if (last_status_print == 0 ||
+                (now - last_status_print) >= pdMS_TO_TICKS(OT_STATUS_PRINT_INTERVAL_MS))
+            {
+                um_ot_print_sensor_status();
+                last_status_print = now;
             }
 
             sensor_step++;

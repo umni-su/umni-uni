@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -110,7 +111,8 @@ esp_err_t um_storage_write_file(const char* file_path, const char* data)
     
     FILE* f = fopen(file_path, "w");
     if (f == NULL) {
-        ESP_LOGE(TAG_STORAGE, "Failed to open file for writing: %s", file_path);
+        ESP_LOGE(TAG_STORAGE, "Failed to open file for writing: %s (errno=%d: %s)",
+                 file_path, errno, strerror(errno));
         return ESP_FAIL;
     }
     

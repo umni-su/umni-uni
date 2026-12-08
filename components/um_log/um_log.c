@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -443,16 +444,22 @@ static void um_log_write_pending(FILE **pf)
         return;
     }
     FILE *f = *pf; /* Если writer отстал больше чем на кольцо — склеиваем потерю в одну строку. */
+    long file_size = 0;
+    struct stat st;
+    if (stat(UM_LOG_PATH_NEW, &st) == 0)
+        file_size = (long)st.st_size;
     if (target - s_flushed_seq > UM_LOG_SLOTS)
     {
         uint32_t skip = target - s_flushed_seq - UM_LOG_SLOTS;
-        if (fprintf(f, "! %" PRIu32 " messages dropped (journal overflow)\n", skip) < 0)
+        int written = fprintf(f, "! %" PRIu32 " messages dropped (journal overflow)\n", skip);
+        if (written < 0)
         {
             portENTER_CRITICAL(&s_ring_lock);
             s_write_errors++;
             portEXIT_CRITICAL(&s_ring_lock);
             return;
         }
+        file_size += written;
         portENTER_CRITICAL(&s_ring_lock);
         s_dropped += skip;
         portEXIT_CRITICAL(&s_ring_lock);
@@ -484,8 +491,9 @@ static void um_log_write_pending(FILE **pf)
             return;
         }
         s_flushed_seq = n;
-        long pos = ftell(f);
-        if (pos > 0 && pos >= (long)CONFIG_UM_CFG_LOG_FILE_LIMIT)
+        if (written > 0)
+            file_size += written;
+        if (file_size >= (long)CONFIG_UM_CFG_LOG_FILE_LIMIT)
         {
             fclose(f);
             um_log_rotate();
@@ -498,6 +506,7 @@ static void um_log_write_pending(FILE **pf)
                 return;
             }
             f = *pf;
+            file_size = 0;
         }
     }
 }
