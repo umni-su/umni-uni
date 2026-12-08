@@ -690,4 +690,18 @@ menu "UMNI Configuration"
                 Значение по умолчанию для um_alarm_set_debounce().
     endmenu
 
+    # ============================================
+    # Named constants
+    # ============================================
+    menu "Constants (um_consts)"
+        config UM_CFG_CONSTS_MAX
+            int "Maximum number of constants"
+            range 4 64
+            default 20
+            help
+                Максимальное количество именованных констант (уставки, режимы,
+                флаги), хранимых в /spiffs/consts.json. Константы доступны
+                через REST /api/consts и используются в um_automations/um_cron.
+    endmenu
+
 endmenu  # UMNI Configuration
