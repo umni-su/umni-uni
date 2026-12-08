@@ -40,6 +40,7 @@ static const char *TAG = "cron";
 
 #define ACT_BOOL 0
 #define ACT_SET 1
+#define ACT_TOGGLE 2
 
 #define SUB_NONE 0
 #define SUB_CH 1
@@ -327,13 +328,20 @@ static esp_err_t fill_action(um_capability_t cap, uint8_t subtype, uint8_t kind,
 
     if (kind == ACT_BOOL)
     {
+        if (cJSON_IsString(value) && value->valuestring &&
+            strcmp(value->valuestring, "toggle") == 0)
+        {
+            dst->kind = ACT_TOGGLE;
+            dst->value = 0;
+            return ESP_OK;
+        }
         if (cJSON_IsBool(value))
             dst->value = cJSON_IsTrue(value) ? 1 : 0;
         else if (cJSON_IsNumber(value))
             dst->value = value->valueint != 0 ? 1 : 0;
         else
         {
-            ESP_LOGW(TAG, "Action %s must be boolean", safe_cap_name(cap));
+            ESP_LOGW(TAG, "Action %s must be boolean or \"toggle\"", safe_cap_name(cap));
             return ESP_ERR_INVALID_ARG;
         }
     }
@@ -454,23 +462,43 @@ static void execute_action(const um_cron_action_t *action)
         if (action->cap >= UM_CAP_OUT1 && action->cap <= UM_CAP_OUT8)
         {
             um_do_port_index_t index = (um_do_port_index_t)(action->cap - UM_CAP_OUT1);
-            um_dio_set_output(index, action->value ? DO_HIGH : DO_LOW);
+            if (action->kind == ACT_TOGGLE)
+            {
+                esp_err_t err = um_dio_toggle_output((uint8_t)index);
+                ESP_LOGI(TAG, "Toggle output %d: %s", (int)index + 1, esp_err_to_name(err));
+            }
+            else
+            {
+                um_dio_set_output(index, action->value ? DO_HIGH : DO_LOW);
+            }
             return;
         }
 #endif
 #if UM_FEATURE_ENABLED(OC1)
         if (action->cap == UM_CAP_OC1)
         {
-            um_opencollectors_set(UM_OC_CHANNEL_1,
-                                  action->value ? UM_OC_STATE_ON : UM_OC_STATE_OFF);
+            if (action->kind == ACT_TOGGLE)
+            {
+                esp_err_t err = um_opencollectors_toggle(UM_OC_CHANNEL_1);
+                ESP_LOGI(TAG, "Toggle OC1: %s", esp_err_to_name(err));
+            }
+            else
+                um_opencollectors_set(UM_OC_CHANNEL_1,
+                                      action->value ? UM_OC_STATE_ON : UM_OC_STATE_OFF);
             return;
         }
 #endif
 #if UM_FEATURE_ENABLED(OC2)
         if (action->cap == UM_CAP_OC2)
         {
-            um_opencollectors_set(UM_OC_CHANNEL_2,
-                                  action->value ? UM_OC_STATE_ON : UM_OC_STATE_OFF);
+            if (action->kind == ACT_TOGGLE)
+            {
+                esp_err_t err = um_opencollectors_toggle(UM_OC_CHANNEL_2);
+                ESP_LOGI(TAG, "Toggle OC2: %s", esp_err_to_name(err));
+            }
+            else
+                um_opencollectors_set(UM_OC_CHANNEL_2,
+                                      action->value ? UM_OC_STATE_ON : UM_OC_STATE_OFF);
             return;
         }
 #endif
@@ -483,10 +511,28 @@ static void execute_action(const um_cron_action_t *action)
         switch (action->subtype)
         {
         case SUB_CH:
-            um_ot_set_ch_en(action->value != 0);
+            if (action->kind == ACT_TOGGLE)
+            {
+                um_ot_data_t data = um_ot_get_data();
+                ESP_LOGI(TAG, "Toggle OpenTherm CH -> %d", !data.ch_en);
+                um_ot_set_ch_en(!data.ch_en);
+            }
+            else
+            {
+                um_ot_set_ch_en(action->value != 0);
+            }
             break;
         case SUB_DHW:
-            um_ot_set_dhw_en(action->value != 0);
+            if (action->kind == ACT_TOGGLE)
+            {
+                um_ot_data_t data = um_ot_get_data();
+                ESP_LOGI(TAG, "Toggle OpenTherm DHW -> %d", !data.dhw_en);
+                um_ot_set_dhw_en(!data.dhw_en);
+            }
+            else
+            {
+                um_ot_set_dhw_en(action->value != 0);
+            }
             break;
         case SUB_CH_SP:
             um_ot_set_ch_setpoint(action->value);
@@ -627,7 +673,9 @@ static cJSON *build_actions_json_locked(const um_cron_rule_t *rule)
                     break;
                 cJSON_AddItemToObject(obj, "opentherm", ot);
             }
-            if (action->kind == ACT_BOOL)
+            if (action->kind == ACT_TOGGLE)
+                cJSON_AddStringToObject(ot, key, "toggle");
+            else if (action->kind == ACT_BOOL)
                 cJSON_AddBoolToObject(ot, key, action->value != 0);
             else
                 cJSON_AddNumberToObject(ot, key, action->value);
@@ -635,7 +683,9 @@ static cJSON *build_actions_json_locked(const um_cron_rule_t *rule)
         else
         {
             const char *key = safe_cap_name((um_capability_t)action->cap);
-            if (action->kind == ACT_BOOL)
+            if (action->kind == ACT_TOGGLE)
+                cJSON_AddStringToObject(obj, key, "toggle");
+            else if (action->kind == ACT_BOOL)
                 cJSON_AddBoolToObject(obj, key, action->value != 0);
             else
                 cJSON_AddNumberToObject(obj, key, action->value);

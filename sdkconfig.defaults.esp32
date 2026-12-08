@@ -34,3 +34,7 @@ CONFIG_UM_CFG_OUT7_INDEX=7
 CONFIG_UM_CFG_OUT8_INDEX=8
 
 CONFIG_UM_FEATURE_AUTOMATIONS=y
+
+# Корневые сертификаты для TLS-клиента (um_webhooks): публичные CA (~16 КБ)
+# Вместо полного бандла (200 CA, ~66 КБ). Меняется только состав CA.
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y

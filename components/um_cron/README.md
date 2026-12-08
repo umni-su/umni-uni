@@ -48,9 +48,9 @@
 
 | Ключ | Значение | Вызов |
 | --- | --- | --- |
-| `out1`…`out8` | `true`/`false` | `um_dio_set_output()` |
-| `oc1`, `oc2` | `true`/`false` | `um_opencollectors_set()` |
-| `opentherm.ch`, `opentherm.dhw` | `true`/`false` | `um_ot_set_ch_en()`, `um_ot_set_dhw_en()` |
+| `out1`…`out8` | `true`/`false`/`"toggle"` | `um_dio_set_output()` / `um_dio_toggle_output()` |
+| `oc1`, `oc2` | `true`/`false`/`"toggle"` | `um_opencollectors_set()` / `um_opencollectors_toggle()` |
+| `opentherm.ch`, `opentherm.dhw` | `true`/`false`/`"toggle"` | `um_ot_set_ch_en()`, `um_ot_set_dhw_en()` |
 | `opentherm.ch_sp`, `opentherm.dhw_sp` | число `0..100`, °C | `um_ot_set_ch_setpoint()`, `um_ot_set_dhw_setpoint()` |
 
 Ключи выключенных в прошивке capabilities пропускаются с предупреждением в лог.

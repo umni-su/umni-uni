@@ -725,14 +725,19 @@ esp_err_t um_dio_get_all_outputs(uint8_t *states)
 esp_err_t um_dio_toggle_output(uint8_t output_idx)
 {
 #if UM_FEATURE_ENABLED(OUTPUTS)
-    bool current_state;
-    esp_err_t res = um_dio_get_output(output_idx, &current_state);
-    if (res != ESP_OK)
+    if (output_idx > 7)
     {
-        return res;
+        ESP_LOGE(TAG, "Invalid output index: %d", output_idx);
+        return ESP_ERR_INVALID_ARG;
     }
 
-    return um_dio_set_output(output_idx, !current_state);
+    /* output_data хранит физические биты, а set_output принимает логический
+     * индекс OUTn, поэтому читаем состояние через тот же маппинг. */
+    uint8_t output_bit = (uint8_t)(1U << get_output_index((um_do_port_index_t)output_idx));
+    bool current_state = (output_data & output_bit) == 0;
+
+    return um_dio_set_output((um_do_port_index_t)output_idx,
+                             current_state ? DO_LOW : DO_HIGH);
 #else
     ESP_LOGE(TAG, "Outputs feature not enabled");
     return ESP_ERR_NOT_SUPPORTED;

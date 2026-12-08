@@ -5,6 +5,7 @@
 ## Возможности
 
 - ✅ Поддержка HTTP и HTTPS
+- ✅ HTTPS с проверкой сертификата по корневым CA (публичный CMN-бандл)
 - ✅ Проверка статуса вебхуков (включен/выключен)
 - ✅ Автоматическое получение URL из NVS
 - ✅ Отправка JSON (cJSON или строка)
@@ -17,6 +18,28 @@
 - ESP-IDF v4.4 или выше
 - Компонент `um_nvs` для хранения конфигурации
 - `cJSON` (встроен в ESP-IDF)
+
+## HTTPS и проверка сертификата
+
+Для `https://`-URL в конфиг `esp_http_client` подставляется
+`.crt_bundle_attach = esp_crt_bundle_attach`, то есть TLS-соединение проверяется
+по корневым CA из бандла (`CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y`). В проекте выбран
+публичный набор `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN` (см.
+`sdkconfig.defaults.esp32`) — это Let's Encrypt, DigiCert, Sectigo/Comodo,
+GlobalSign, Google Trust и другие публичные CA.
+
+Следствия:
+
+- вебхуки на обычные публичные сервисы работают;
+- **самоподписные сертификаты и внутренние CA не проходят проверку** — соединение
+  завершится ошибкой TLS (`MBEDTLS_ERR_X509_CERT_VERIFY_FAILED`);
+- для внутреннего CA нужен свой сертификат: либо `config.cert_pem` с PEM-строкой,
+  либо `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_NONE` +
+  `CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE` со своим бандлом.
+
+> `skip_cert_common_name_check` в коде оставлен для совместимости с частью
+> серверов, но подмену сертификата он не разрешает: цепочка всё равно должна
+> сходиться к CA из бандла.
 
 ## Установка
 

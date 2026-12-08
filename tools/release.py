@@ -3,10 +3,11 @@
 
 Запуск из окружения, в котором активирован ESP-IDF (idf.py в PATH):
 
-    python tools/release.py            # инкрементальная сборка
+    python tools/release.py            # инкрементальная сборка (dev: -Og)
     python tools/release.py --clean    # полная пересборка с нуля
+    python tools/release.py --prod     # production: + configs/sdkconfig.prod
 
-Результат: releases/<профиль>-<версия>.bin
+Результат: releases/<профиль>-<версия>.bin (prod: ...-prod.bin)
 Каждый профиль собирается в собственном каталоге build-<профиль>/ со своим sdkconfig.
 """
 
@@ -20,28 +21,37 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CONFIGS = ROOT / "configs"
 RELEASES = ROOT / "releases"
-PARTITIONS = ROOT / "partitions-coredump.csv"
+DEFAULT_PARTITION_TABLE = "partitions.csv"
 PROFILE_PREFIX = "sdkconfig.defaults."
+PROFILE_SKIP = {"prod"}  # overlays, не являющиеся профилями устройств
 SERVICE_BINS = {"bootloader.bin", "partition-table.bin", "ota_data_initial.bin"}
 VERSION_RE = re.compile(r'^CONFIG_UMNI_FW_VERSION="([^"]+)"', re.MULTILINE)
+PARTITION_RE = re.compile(r'^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="([^"]+)"', re.MULTILINE)
 
 
 def find_profiles():
     return sorted(
         p.name[len(PROFILE_PREFIX):]
         for p in CONFIGS.glob(PROFILE_PREFIX + "*")
-        if p.is_file()
+        if p.is_file() and p.name[len(PROFILE_PREFIX):] not in PROFILE_SKIP
     )
 
 
-def ota_slot_size():
-    for line in PARTITIONS.read_text(encoding="utf-8").splitlines():
+def find_partition_table(build_dir):
+    """Таблица разделов, с которой фактически собрана прошивка."""
+    match = PARTITION_RE.search((build_dir / "sdkconfig").read_text(encoding="utf-8"))
+    name = match.group(1) if match else DEFAULT_PARTITION_TABLE
+    return ROOT / name
+
+
+def ota_slot_size(table_path):
+    for line in table_path.read_text(encoding="utf-8").splitlines():
         fields = [f.strip() for f in line.split(",")]
         if line.lstrip().startswith("#") or len(fields) < 5:
             continue
         if fields[0] == "ota_0":
             return int(fields[4], 0)
-    raise RuntimeError("ota_0 не найден в partitions-coredump.csv")
+    raise RuntimeError(f"ota_0 не найден в {table_path.name}")
 
 
 def read_version(build_dir):
@@ -59,8 +69,9 @@ def find_app_bin(build_dir):
     return bins[0]
 
 
-def build_profile(idf, profile, clean, slot_size):
-    build_dir = ROOT / f"build-{profile}"
+def build_profile(idf, profile, clean, prod):
+    build_name = f"build-{profile}-prod" if prod else f"build-{profile}"
+    build_dir = ROOT / build_name
     if clean and build_dir.exists():
         shutil.rmtree(build_dir)
 
@@ -69,19 +80,23 @@ def build_profile(idf, profile, clean, slot_size):
         "-B", str(build_dir),
         "-D", f"SDKCONFIG={build_dir / 'sdkconfig'}",
         "-D", f"UMNI_DEVICE={profile}",
-        "build",
     ]
+    if prod:
+        cmd += ["-D", "UMNI_PROD=1"]
+    cmd.append("build")
     subprocess.run(cmd, cwd=ROOT, check=True)
 
     version = read_version(build_dir)
     app_bin = find_app_bin(build_dir)
     size = app_bin.stat().st_size
+    slot_size = ota_slot_size(find_partition_table(build_dir))
     if size > slot_size:
         raise RuntimeError(
             f"образ {size} байт больше OTA-слота {slot_size} байт"
         )
 
-    target = RELEASES / f"{profile}-{version}.bin"
+    suffix = "-prod" if prod else ""
+    target = RELEASES / f"{profile}-{version}{suffix}.bin"
     shutil.copyfile(app_bin, target)
     return target, size, slot_size
 
@@ -102,7 +117,11 @@ def main():
     parser = argparse.ArgumentParser(description="Сборка релизных прошивок UMNI Uni")
     parser.add_argument(
         "--clean", action="store_true",
-        help="удалить build-<профиль>/ перед сборкой (полная пересборка)",
+        help="удалить build-<профиль>[-prod]/ перед сборкой (полная пересборка)",
+    )
+    parser.add_argument(
+        "--prod", action="store_true",
+        help="production-сборка: применить configs/sdkconfig.prod (UMNI_PROD=1)",
     )
     args = parser.parse_args()
 
@@ -114,18 +133,18 @@ def main():
     if not profiles:
         sys.exit(f"Профили не найдены в {CONFIGS}")
 
-    slot_size = ota_slot_size()
     RELEASES.mkdir(exist_ok=True)
 
     results = []
     for profile in profiles:
-        print(f"\n===== {profile} =====")
+        label = f"{profile} [prod]" if args.prod else profile
+        print(f"\n===== {label} =====")
         try:
-            target, size, slot = build_profile(idf, profile, args.clean, slot_size)
-            results.append((profile, "OK", f"{target.name}, {size / 1024:.0f} КБ "
-                                           f"({size * 100 // slot}% слота)"))
+            target, size, slot = build_profile(idf, profile, args.clean, args.prod)
+            results.append((label, "OK", f"{target.name}, {size / 1024:.0f} КБ "
+                                        f"({size * 100 // slot}% OTA-слота занято)"))
         except (subprocess.CalledProcessError, RuntimeError) as e:
-            results.append((profile, "ОШИБКА", str(e)))
+            results.append((label, "ОШИБКА", str(e)))
 
     print("\n===== Итог =====")
     for profile, status, detail in results:

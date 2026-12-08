@@ -1,4 +1,5 @@
 #include "um_webhooks.h"
+#include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include <string.h>
 #include <stdlib.h>
@@ -58,7 +59,7 @@ static esp_err_t um_webhooks_send_request(const char *url, const char *method,
     if (is_https)
     {
         ESP_LOGI(TAG, "Using HTTPS for URL: %s", url);
-        config.cert_pem = NULL; // Используем стандартные корневые сертификаты
+        config.crt_bundle_attach = esp_crt_bundle_attach; // проверка по корневым CA из бандла (CMN)
         config.transport_type = HTTP_TRANSPORT_OVER_SSL;
     }
 

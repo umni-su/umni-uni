@@ -112,8 +112,12 @@ idf.py --version
 sdkconfig.defaults                 общие настройки (версия, разделы, coredump, 4 МБ, все фичи = n)
         +
 sdkconfig.defaults.esp32           общие настройки для ESP32 (I2C, Ethernet SPI, SD, OT, RF433,
-        +                         1-Wire, PCF8574, ADC-каналы, индексы входов/выходов, automations)
+        +                         1-Wire, PCF8574, ADC-каналы, индексы входов/выходов, automations,
+        +                         корневые сертификаты TLS: CMN-бандл)
 configs/sdkconfig.defaults.<dev>   профиль конкретного устройства (включает нужные фичи/пины)
+        +
+configs/sdkconfig.prod             только для production-сборки (UMNI_PROD=1): -Os, урезанные
+        +                         mbedTLS/lwIP/Wi-Fi. Подключается последним, переопределяет профиль
         =
 sdkconfig                          сгенерированный итоговый конфиг (в git не хранится)
 ```
@@ -124,8 +128,9 @@ sdkconfig                          сгенерированный итоговы
    формируется макрос `UMNI_DEVICE="umni-c1"` для C-кода и путь к профилю:
    `configs/sdkconfig.defaults.${UMNI_DEVICE}`.
 2. `SDKCONFIG_DEFAULTS` — список defaults-файлов в порядке применения:
-   `sdkconfig.defaults` → `sdkconfig.defaults.esp32` (указан дважды, безвредно) →
-   `configs/sdkconfig.defaults.${UMNI_DEVICE}`. Поздние файлы переопределяют ранние.
+   `sdkconfig.defaults` → `sdkconfig.defaults.esp32` →
+   `configs/sdkconfig.defaults.${UMNI_DEVICE}` →
+   (при `UMNI_PROD=1`) `configs/sdkconfig.prod`. Поздние файлы переопределяют ранние.
 
 Файлы `configs/*` добавлены в include path, поэтому в коде доступен
 `#include "base_config.h"` с макросами вида `UM_FEATURE_ENABLED(WEBHOOKS)`.
@@ -157,14 +162,15 @@ Select-String -Path build/CMakeCache.txt -Pattern '^UMNI_DEVICE:'
 
 | Профиль | Файл | Состояние | Назначение |
 | --- | --- | --- | --- |
-| `umni-c1` | `configs/sdkconfig.defaults.umni-c1` | ✅ собирается, образ ~1,19 МБ | Полная конфигурация: Ethernet + Wi-Fi, 2 OC, buzzer, alarm, PCF8574 (6 входов / 8 выходов), OpenTherm, 1-Wire, 2×NTC, 2×AI, RF433, webserver, webhooks, trust, cron |
-| `umni-c1-mini` | `configs/sdkconfig.defaults.umni-c1-mini` | ✅ собирается, образ ~1,17 МБ | Урезанная C1: без OC, alarm и AI; 2 входа, 4 выхода; свой I2C/SPI/buzzer; cron |
+| `umni-c1` | `configs/sdkconfig.defaults.umni-c1` | ✅ dev ~1,28 МБ / **prod ~1,09 МБ** (43 % OTA-слота свободно) | Полная конфигурация: Ethernet + Wi-Fi, 2 OC, buzzer, alarm, PCF8574 (6 входов / 8 выходов), OpenTherm, 1-Wire, 2×NTC, 2×AI, RF433, webserver, webhooks, trust, cron |
+| `umni-c1-mini` | `configs/sdkconfig.defaults.umni-c1-mini` | ✅ **prod ~1,08 МБ** | Урезанная C1: без OC, alarm и AI; 2 входа, 4 выхода; свой I2C/SPI/buzzer; cron |
+| `umni-c1-v2` | `configs/sdkconfig.defaults.umni-c1-v2` | ✅ **prod ~1,08 МБ** | Ревизия C1: другой I2C/SPI (SDA=21, SCL=22, MOSI=23), 1 OC, cron |
 | `umni-ot` | `configs/sdkconfig.defaults.umni-ot` | ⚠️ пока не собирается | Файл пустой (0 байт) — все функции выключены; профиль-заготовка |
 | `umni-skud` | — | ❌ нет профиля | Указан только в UI/CMake, файла defaults нет — сборка падает |
 
-Состояние проверено на ESP-IDF v6.0. Причина ошибки `umni-ot` — в разделе
-[Известные проблемы](#известные-проблемы). Команды сборки для всех профилей
-одинаковые.
+Размеры замерены на ESP-IDF v6.1.1 (`idf.py size`, OTA-слот 1,875 МБ).
+dev-сборка идёт с `-Og` и полным отладочным конфигом, prod — с `-Os` и
+`configs/sdkconfig.prod`, поэтому prod-образ примерно на 15 % меньше.
 
 ### Матрица функций
 
@@ -301,6 +307,45 @@ idf.py -B build-mini  -D SDKCONFIG="$root/sdkconfig.mini"  -D UMNI_DEVICE=umni-c
   параллельный запуск двух `idf.py` в одном дереве лучше не делать.
 - Для повторной сборки достаточно `idf.py -B build-c1 build` (значения `-D`
   кешируются в `build-c1/CMakeCache.txt`).
+
+### Production-сборка (`UMNI_PROD=1`)
+
+Production-настройки вынесены в [`configs/sdkconfig.prod`](configs/sdkconfig.prod) и
+применяются только при `UMNI_PROD=1` (подключаются последним, после профиля):
+
+- `CONFIG_COMPILER_OPTIMIZATION_SIZE=y` — `-Os` вместо `-Og`;
+- mbedTLS: только TLS-клиент (HTTPS-сервера в прошивке нет), отключены неиспользуемые
+  парсеры (PKCS7, PEM-write, CSR, CRL), лишние эллиптические кривые, self-test;
+- `CONFIG_LWIP_IPV6=n` — только IPv4;
+- Wi-Fi: WPA2-PSK/OPEN — без WPA3/OWE/Enterprise (`um_wifi` других режимов не использует).
+
+Сборка вручную:
+
+```powershell
+$root = (Get-Location).Path
+idf.py -B build-c1-prod -D SDKCONFIG="$root/sdkconfig.c1-prod" `
+       -D UMNI_DEVICE=umni-c1 -D UMNI_PROD=1 build
+```
+
+`UMNI_PROD` — CMake-cache переменная. При переключении dev/prod в одном
+build-каталоге удалите `sdkconfig` (defaults применяются только при его создании).
+
+Все профили сразу:
+
+```powershell
+python tools/release.py            # dev:  build-<профиль>/      -> releases/<профиль>-<версия>.bin
+python tools/release.py --prod     # prod: build-<профиль>-prod/ -> releases/<профиль>-<версия>-prod.bin
+python tools/release.py --clean --prod
+```
+
+Скрипт проверяет, что образ влезает в OTA-слот той таблицы разделов, с которой
+реально собрана прошивка, и предупреждает об изменении `dependencies.lock`.
+
+> Логи и `um_log` prod-оверлей **не трогает**: `CONFIG_LOG_MAXIMUM_LEVEL`,
+> `CONFIG_LOG_DEFAULT_LEVEL` и `CONFIG_UM_CFG_LOG_*` остаются как в профиле,
+> перехват `ESP_LOG*` в ring/SPIFFS работает одинаково в dev и prod.
+
+> `releases/*.bin` и `build-*/` — артефакты, в git не коммитятся.
 
 ### menuconfig
 

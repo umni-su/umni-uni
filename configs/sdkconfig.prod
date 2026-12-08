@@ -1,0 +1,49 @@
+# ============================================================================
+# Production overlay (UMNI_PROD=1), применяется ПОСЛЕДНИМ после профиля устройства.
+# Сборка: idf.py -D UMNI_PROD=1 ... build   (или python tools/release.py --prod)
+#
+# Здесь только общепроектные настройки, которые не меняют набор UM_FEATURE_*
+# (включение фич остаётся в configs/sdkconfig.defaults.<device>).
+#
+# Сознательно НЕ трогаем (диагностика должна оставаться рабочей):
+#   CONFIG_LOG_MAXIMUM_LEVEL / CONFIG_LOG_DEFAULT_LEVEL  - перехват в um_log
+#   CONFIG_UM_CFG_LOG_*                                  - ring/SPIFFS um_log
+#   CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_*            - assert'ы
+#   CONFIG_ESP_ERR_TO_NAME_LOOKUP                        - тексты ошибок
+#   CONFIG_MBEDTLS_ERROR_STRINGS                         - тексты ошибок TLS
+#   CONFIG_MDNS_ENABLE_BROWSE                            - mdns_query_ptr (um_sockets)
+# ============================================================================
+
+# --- Оптимизация по размеру (-Os вместо -Og) --------------------------------
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# --- mbedTLS: клиентский TLS, без HTTPS-сервера и неиспользуемых парсеров ----
+CONFIG_MBEDTLS_TLS_CLIENT_ONLY=y
+CONFIG_MBEDTLS_PKCS7_C=n
+CONFIG_MBEDTLS_PEM_WRITE_C=n
+CONFIG_MBEDTLS_X509_CSR_PARSE_C=n
+CONFIG_MBEDTLS_X509_CRL_PARSE_C=n
+CONFIG_MBEDTLS_SELF_TEST=n
+CONFIG_MBEDTLS_SSL_MAX_FRAGMENT_LENGTH=n
+CONFIG_MBEDTLS_SSL_RENEGOTIATION=n
+CONFIG_MBEDTLS_X509_REMOVE_INFO=y
+
+# Кривые: P-256/P-384 достаточно для публичных CA
+CONFIG_MBEDTLS_ECP_DP_SECP521R1_ENABLED=n
+CONFIG_MBEDTLS_ECP_DP_SECP256K1_ENABLED=n
+CONFIG_MBEDTLS_ECP_DP_BP256R1_ENABLED=n
+CONFIG_MBEDTLS_ECP_DP_BP384R1_ENABLED=n
+CONFIG_MBEDTLS_ECP_DP_BP512R1_ENABLED=n
+
+# --- Корневые сертификаты: публичные CA (~16 КБ вместо ~66 КБ полного) ------
+# Значение задано в sdkconfig.defaults.esp32 (общее для dev и prod), здесь — напоминание.
+# CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
+
+# --- lwIP: только IPv4 ------------------------------------------------------
+CONFIG_LWIP_IPV6=n
+
+# --- Wi-Fi: um_wifi использует только WPA2-PSK/OPEN -------------------------
+CONFIG_ESP_WIFI_ENABLE_WPA3_SAE=n
+CONFIG_ESP_WIFI_ENABLE_WPA3_OWE_STA=n
+CONFIG_ESP_WIFI_ENABLE_WPA3_OWE_SOFTAP=n
+CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
