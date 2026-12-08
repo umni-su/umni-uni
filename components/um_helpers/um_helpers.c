@@ -442,7 +442,7 @@ esp_err_t um_helpers_mdns_init(void)
 {
     if (s_mdns_init)
         return ESP_OK;
-    ESP_LOGI(MDNS_TAG, "Initializing mDNS...");
+    ESP_LOGD(MDNS_TAG, "Initializing mDNS...");
 
     // Инициализируем mDNS
     esp_err_t err = mdns_init();
@@ -452,6 +452,8 @@ esp_err_t um_helpers_mdns_init(void)
         return err;
     }
 
+    char ready_host[DEVICE_NAME_MAX_LEN] = {0};
+
     // Получаем hostname из NVS (как в вашем коде)
     char *hostname = NULL;
     err = um_nvs_get_hostname(&hostname);
@@ -460,7 +462,8 @@ esp_err_t um_helpers_mdns_init(void)
     {
         // Используем сохранённый hostname
         mdns_hostname_set(hostname);
-        ESP_LOGI(MDNS_TAG, "Hostname set from NVS: %s.local", hostname);
+        strlcpy(ready_host, hostname, sizeof(ready_host));
+        ESP_LOGD(MDNS_TAG, "Hostname set from NVS: %s.local", hostname);
         free(hostname);
     }
     else
@@ -471,7 +474,8 @@ esp_err_t um_helpers_mdns_init(void)
                                                  generated_name,
                                                  sizeof(generated_name));
         mdns_hostname_set(generated_name);
-        ESP_LOGI(MDNS_TAG, "Hostname generated from MAC: %s.local", generated_name);
+        strlcpy(ready_host, generated_name, sizeof(ready_host));
+        ESP_LOGD(MDNS_TAG, "Hostname generated from MAC: %s.local", generated_name);
     }
 
     // Устанавливаем инстанс имя (friendly name)
@@ -480,7 +484,7 @@ esp_err_t um_helpers_mdns_init(void)
     err = um_mdns_add_basic_services();
     err = um_mdns_add_discovery();
 
-    ESP_LOGI(MDNS_TAG, "mDNS initialized successfully");
+    ESP_LOGI(MDNS_TAG, "mDNS ready: %s.local, http:80", ready_host[0] ? ready_host : "unknown");
     s_mdns_init = true;
     return ESP_OK;
 }
@@ -493,7 +497,7 @@ bool um_helpers_mdns_running(void)
 // Добавление базовых сервисов для обнаружения
 esp_err_t um_mdns_add_basic_services(void)
 {
-    ESP_LOGI(MDNS_TAG, "Adding basic mDNS services...");
+    ESP_LOGD(MDNS_TAG, "Adding basic mDNS services...");
 
     // HTTP сервис (для веб-интерфейса)
     mdns_txt_item_t http_txt[] = {
@@ -509,7 +513,7 @@ esp_err_t um_mdns_add_basic_services(void)
         ESP_LOGW(MDNS_TAG, "Failed to add HTTP service: %d", err);
     }
 
-    ESP_LOGI(MDNS_TAG, "Basic services added");
+    ESP_LOGD(MDNS_TAG, "Basic services added");
     return ESP_OK;
 }
 
@@ -571,7 +575,7 @@ esp_err_t um_mdns_add_service(const char *instance_name,
 
     if (err == ESP_OK)
     {
-        ESP_LOGI(MDNS_TAG, "Service added: %s.%s.%s on port %d",
+        ESP_LOGD(MDNS_TAG, "Service added: %s.%s.%s on port %d",
                  instance_name, service_type, proto, port);
     }
     else

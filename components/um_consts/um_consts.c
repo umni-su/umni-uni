@@ -634,7 +634,7 @@ esp_err_t um_consts_set_value(const char *name, double value)
     xSemaphoreGive(s_lock);
 
     publish_after_unlock(&snapshot, true);
-    ESP_LOGI(TAG, "Const %s = %.3f", snapshot.name, snapshot.value);
+    ESP_LOGD(TAG, "Const %s = %.3f", snapshot.name, snapshot.value);
     return ESP_OK;
 }
 
@@ -744,7 +744,7 @@ esp_err_t um_consts_update(const char *name, cJSON *item)
     if (err == ESP_OK)
     {
         memcpy(s_consts, s_tx, sizeof(s_consts));
-        ESP_LOGI(TAG, "Const %s updated", name);
+        ESP_LOGD(TAG, "Const %s updated", name);
     }
 
     um_const_t snapshot = s_consts[idx];

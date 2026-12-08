@@ -53,6 +53,16 @@ bool enableCentralHeating2 = false;
 
 static const char *TAG = "opentherm";
 
+/* Компактное состояние фичи для журнала: R/W, R или "-". */
+static const char *ot_feature_mode(bool read, bool write)
+{
+    if (read && write)
+        return "R/W";
+    if (read)
+        return "R";
+    return "-";
+}
+
 static um_ot_data_t ot_data;
 
 /* Защита от частого включения/отключения CH и DHW (по одному guard на канал) */
@@ -502,7 +512,7 @@ static bool um_ot_send_master_status(void)
     // Логируем только первые ошибки
     if (comm_fail_count < COMM_FAIL_LIMIT)
     {
-        ESP_LOGW(TAG, "Failed to send master status, response: %d", resp_status);
+        ESP_LOGD(TAG, "Failed to send master status, response: %d", resp_status);
     }
     else if (comm_fail_count == COMM_FAIL_LIMIT)
     {
@@ -1558,7 +1568,7 @@ char *um_ot_get_status_json(void)
  */
 esp_err_t um_ot_detect_supported_features(void)
 {
-    ESP_LOGI(TAG, "=== Detecting boiler supported features ===");
+    ESP_LOGD(TAG, "=== Detecting boiler supported features ===");
 
     // Быстрая проверка - есть ли котел?
     esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_STATUS, 0));
@@ -1580,7 +1590,7 @@ esp_err_t um_ot_detect_supported_features(void)
     vTaskDelay(pdMS_TO_TICKS(50));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.modulation = (msg_type != OT_UNKNOWN_DATA_ID);
-    ESP_LOGI(TAG, "Modulation read: %s", ot_data.supported.modulation ? "SUPPORTED" : "NOT supported");
+    ESP_LOGD(TAG, "Modulation read: %s", ot_data.supported.modulation ? "SUPPORTED" : "NOT supported");
 
     // 2. Проверяем поддержку записи макс. модуляции (ID=14) - НЕ ПИШЕМ!
     // Для проверки поддержки используем READ, а не WRITE!
@@ -1588,21 +1598,21 @@ esp_err_t um_ot_detect_supported_features(void)
     vTaskDelay(pdMS_TO_TICKS(50));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.modulation_write = (msg_type != OT_UNKNOWN_DATA_ID && msg_type != OT_DATA_INVALID);
-    ESP_LOGI(TAG, "Modulation write: %s", ot_data.supported.modulation_write ? "SUPPORTED" : "NOT supported");
+    ESP_LOGD(TAG, "Modulation write: %s", ot_data.supported.modulation_write ? "SUPPORTED" : "NOT supported");
 
     // 3. Проверяем кривую нагрева (ID=58) - ТОЛЬКО ЧТЕНИЕ
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_OTC_CURVE_RATIO, 0));
     vTaskDelay(pdMS_TO_TICKS(50));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.heat_curve = (msg_type != OT_UNKNOWN_DATA_ID);
-    ESP_LOGI(TAG, "Heat curve read: %s", ot_data.supported.heat_curve ? "SUPPORTED" : "NOT supported");
+    ESP_LOGD(TAG, "Heat curve read: %s", ot_data.supported.heat_curve ? "SUPPORTED" : "NOT supported");
 
     // 4. Проверяем поддержку записи кривой нагрева - ТОЛЬКО ЧТЕНИЕ
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_OTC_CURVE_RATIO, 0));
     // Поддержка записи определяется наличием bounds
     esp_ot_min_max_t bounds = esp_ot_get_heat_curve_ul_bounds();
     ot_data.supported.heat_curve_write = (bounds.min > 0 || bounds.max > 0);
-    ESP_LOGI(TAG, "Heat curve write: %s", ot_data.supported.heat_curve_write ? "SUPPORTED" : "NOT supported");
+    ESP_LOGD(TAG, "Heat curve write: %s", ot_data.supported.heat_curve_write ? "SUPPORTED" : "NOT supported");
 
     // 5. Проверяем уставку DHW (ID=56) - READ не меняет настройки
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_TDHW_SET, 0));
@@ -1610,33 +1620,40 @@ esp_err_t um_ot_detect_supported_features(void)
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.dhw_setpoint = ot_data.slave_config.dhw_present &&
                                      (msg_type != OT_UNKNOWN_DATA_ID);
-    ESP_LOGI(TAG, "DHW setpoint: %s", ot_data.supported.dhw_setpoint ? "SUPPORTED" : "NOT supported");
+    ESP_LOGD(TAG, "DHW setpoint: %s", ot_data.supported.dhw_setpoint ? "SUPPORTED" : "NOT supported");
 
     // 6. Проверяем датчики (только чтение) - OK
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_TOUTSIDE, 0));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.outside_temp = (msg_type != OT_UNKNOWN_DATA_ID);
-    ESP_LOGI(TAG, "OTC: %s", ot_data.supported.outside_temp ? "SUPPORTED" : "NOT supported");
+    ESP_LOGD(TAG, "OTC: %s", ot_data.supported.outside_temp ? "SUPPORTED" : "NOT supported");
 
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_TRET, 0));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.return_temp = (msg_type != OT_UNKNOWN_DATA_ID);
-    ESP_LOGI(TAG, "Return temperature %s", ot_data.supported.return_temp ? "SUPPORTED" : "NOT supported");
+    ESP_LOGD(TAG, "Return temperature %s", ot_data.supported.return_temp ? "SUPPORTED" : "NOT supported");
 
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_CH_PRESSURE, 0));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.pressure = (msg_type != OT_UNKNOWN_DATA_ID);
-    ESP_LOGI(TAG, "Pressure %s", ot_data.supported.pressure ? "SUPPORTED" : "NOT supported");
+    ESP_LOGD(TAG, "Pressure %s", ot_data.supported.pressure ? "SUPPORTED" : "NOT supported");
 
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_DHW_FLOW_RATE, 0));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.flow_rate = (msg_type != OT_UNKNOWN_DATA_ID);
-    ESP_LOGI(TAG, "Flow rate %s", ot_data.supported.flow_rate ? "SUPPORTED" : "NOT supported");
+    ESP_LOGD(TAG, "Flow rate %s", ot_data.supported.flow_rate ? "SUPPORTED" : "NOT supported");
 
     // ID 1 (Control setpoint) обязателен по OpenTherm v2.2 §5.2.
     ot_data.supported.ch_setpoint = true;
 
-    ESP_LOGI(TAG, "=== Feature detection complete ===");
+    ESP_LOGI(TAG, "OT supported: mod=%s curve=%s dhw_sp=%s otc=%s ret=%s press=%s flow=%s",
+             ot_feature_mode(ot_data.supported.modulation, ot_data.supported.modulation_write),
+             ot_feature_mode(ot_data.supported.heat_curve, ot_data.supported.heat_curve_write),
+             ot_data.supported.dhw_setpoint ? "Y" : "-",
+             ot_data.supported.outside_temp ? "Y" : "-",
+             ot_data.supported.return_temp ? "Y" : "-",
+             ot_data.supported.pressure ? "Y" : "-",
+             ot_data.supported.flow_rate ? "Y" : "-");
     return ESP_OK;
 }
 

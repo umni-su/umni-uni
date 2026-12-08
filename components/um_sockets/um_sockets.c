@@ -22,6 +22,7 @@
 static const char *TAG = "sockets";
 static char discovered_ips[MAX_REMOTE_SERVERS][16];
 static int discovered_count = 0;
+static bool s_broadcast_mode = false;
 static TimerHandle_t discovery_timer;
 
 bool udp_socket_ready = false;
@@ -236,7 +237,7 @@ static void broadcast_fallback(const char *data)
 
 esp_err_t um_sockets_reload_discovery(void)
 {
-    ESP_LOGI(TAG, "Searching servers _umni_srv._udp...");
+    ESP_LOGD(TAG, "Searching servers _umni_srv._udp...");
 
     mdns_result_t *results = NULL;
     esp_err_t err = mdns_query_ptr("_umni_srv", "_udp", 2000, MAX_REMOTE_SERVERS, &results);
@@ -248,8 +249,22 @@ esp_err_t um_sockets_reload_discovery(void)
         {
             mdns_query_results_free(results);
         }
-        ESP_LOGW(TAG, "No servers found. Mode: Broadcast");
+        if (!s_broadcast_mode)
+        {
+            ESP_LOGW(TAG, "No servers found. Mode: Broadcast");
+            s_broadcast_mode = true;
+        }
+        else
+        {
+            ESP_LOGD(TAG, "No servers found. Mode: Broadcast");
+        }
         return ESP_OK;
+    }
+
+    if (s_broadcast_mode)
+    {
+        ESP_LOGI(TAG, "Servers discovered, leaving broadcast mode");
+        s_broadcast_mode = false;
     }
 
     discovered_count = 0;
@@ -259,7 +274,7 @@ esp_err_t um_sockets_reload_discovery(void)
         if (r->addr)
         {
             esp_ip4addr_ntoa(&(r->addr->addr.u_addr.ip4), discovered_ips[discovered_count], 16);
-            ESP_LOGI(TAG, "Сервер найден: %s", discovered_ips[discovered_count]);
+            ESP_LOGD(TAG, "Server found: %s", discovered_ips[discovered_count]);
             discovered_count++;
         }
         r = r->next;

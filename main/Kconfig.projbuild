@@ -38,7 +38,7 @@ menu "UMNI Configuration"
 
         config UM_CFG_LOG_IGNORE_TAGS
             string "Tags excluded from journal (space separated)"
-            default "um_webserver httpd rest STACK heap_init efuse_init app_init cpu_start esp_image boot"
+            default "um_webserver httpd httpd_uri httpd_txrx httpd_sock_err httpd_req rest STACK heap_init efuse_init app_init cpu_start esp_image boot"
             depends on UM_FEATURE_LOG
             help
                 Noisy tags are dropped before the record reaches the ring.

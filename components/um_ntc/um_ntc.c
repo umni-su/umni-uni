@@ -212,7 +212,7 @@ esp_err_t um_ntc_read_temperature(um_ntc_channel_id_t channel_id, float *tempera
     // Check if channel is enabled
     if (channel->state != UM_NTC_STATE_ENABLED)
     {
-        ESP_LOGW(TAG, "Channel %d not enabled, state: %d", channel_id, channel->state);
+        ESP_LOGD(TAG, "Channel %d not enabled, state: %d", channel_id, channel->state);
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -228,7 +228,7 @@ esp_err_t um_ntc_read_temperature(um_ntc_channel_id_t channel_id, float *tempera
             um_store_add_value(s_ntc_stores[channel_id], *temperature);
         }
 
-        ESP_LOGI(TAG, "Channel %d temperature: %.2f°C", channel_id, *temperature);
+        ESP_LOGD(TAG, "Channel %d temperature: %.2f°C", channel_id, *temperature);
     }
     else
     {

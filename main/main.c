@@ -114,7 +114,7 @@ static void um_log_task_stack(const char *name, TaskHandle_t handle)
 
     UBaseType_t watermark = uxTaskGetStackHighWaterMark(handle);
     /* На ESP32 StackType_t = uint8_t, поэтому watermark уже в байтах. */
-    ESP_LOGI("STACK", "%-16s watermark: %4u bytes free (min ever)",
+    ESP_LOGD("STACK", "%-16s watermark: %4u bytes free (min ever)",
              name, (unsigned)watermark);
 }
 
@@ -142,7 +142,7 @@ static void um_log_known_task_stacks(void)
         "tiT",
     };
 
-    ESP_LOGI("STACK", "==== FreeRTOS stack watermarks ====");
+    ESP_LOGD("STACK", "==== FreeRTOS stack watermarks ====");
 
     um_log_task_stack("sensor_pub", publisher_task_handle);
     um_log_task_stack("um_main_device", um_sensors_task_handle);
@@ -158,10 +158,10 @@ static void um_log_known_task_stacks(void)
         um_log_task_stack(task_names[i], handle);
     }
 #else
-    ESP_LOGI("STACK", "xTaskGetHandle unavailable (INCLUDE_xTaskGetHandle!=1)");
+    ESP_LOGD("STACK", "xTaskGetHandle unavailable (INCLUDE_xTaskGetHandle!=1)");
 #endif
 
-    ESP_LOGI("STACK", "Free heap: %lu, min free heap: %lu",
+    ESP_LOGD("STACK", "Free heap: %lu, min free heap: %lu",
              (unsigned long)esp_get_free_heap_size(),
              (unsigned long)esp_get_minimum_free_heap_size());
 
@@ -169,8 +169,16 @@ static void um_log_known_task_stacks(void)
     size_t min_dma = heap_caps_get_minimum_free_size(MALLOC_CAP_DMA);
     size_t largest_dma = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
 
-    ESP_LOGW("DMA_STAT", "free=%u, min=%u, max_block=%u",
-             (unsigned)free_dma, (unsigned)min_dma, (unsigned)largest_dma);
+    if (free_dma < 16 * 1024 || largest_dma < 8 * 1024)
+    {
+        ESP_LOGW("DMA_STAT", "free=%u, min=%u, max_block=%u",
+                 (unsigned)free_dma, (unsigned)min_dma, (unsigned)largest_dma);
+    }
+    else
+    {
+        ESP_LOGD("DMA_STAT", "free=%u, min=%u, max_block=%u",
+                 (unsigned)free_dma, (unsigned)min_dma, (unsigned)largest_dma);
+    }
 }
 
 typedef struct
