@@ -20,7 +20,9 @@
 // Тайминги (в миллисекундах)
 #define OT_KEEPALIVE_INTERVAL_MS 200       // Keep-alive каждые 500 мс
 #define OT_STATUS_PRINT_INTERVAL_MS 300000 // Полный статус в лог раз в 5 минут
+#define OT_SLAVE_REFRESH_MS 1800000        // Паспорт котла раз в 30 минут
 #define OT_CONFIG_READ_INTERVAL_MS 3600000 // Конфигурация каждый час
+#define OT_CONFIG_RETRY_MS 30000           // Повтор при невалидном ответе через 30 с
 #define OT_MAIN_LOOP_DELAY_MS 300          // Основная задержка цикла
 #define OT_ERROR_RETRY_DELAY_MS 5000       // Задержка при ошибке
 #define OT_COMMAND_TIMEOUT_MS 100          // Таймаут команды
@@ -34,6 +36,7 @@ static uint8_t comm_fail_count = 0;
 static uint8_t targetDHWTemp = 59;
 static uint8_t targetCHTemp = 60;
 static bool otEnabled = false;
+static volatile int pending_modulation = -1;
 
 /* Сброс ошибки выполняет только задача OT — HTTP-задача лишь ставит флаг. */
 static volatile bool reset_requested = false;
@@ -107,18 +110,18 @@ static sensor_state_t sensor_state = SENSOR_BOILER_TEMP;
 
 static void um_ot_print_sensor_status(void)
 {
-    ESP_LOGI(TAG, "=== OT STATUS ===");
-    ESP_LOGI(TAG, "Boiler: CH=%s, DHW=%s, Flame=%s, Fault=%s",
+    ESP_LOGI(TAG, "OT: CH=%s DHW=%s Flame=%s Fault=%s Diag=%s",
              ot_data.central_heating_active ? "ON" : "OFF",
              ot_data.hot_water_active ? "ON" : "OFF",
              ot_data.flame_on ? "ON" : "OFF",
-             ot_data.is_fault ? "YES" : "NO");
-    ESP_LOGI(TAG, "Temps: CH=%.1f°C, Return=%.1f°C, DHW=%.1f°C, Outside=%.1f°C",
+             ot_data.is_fault ? "YES" : "NO",
+             ot_data.diagnostic ? "YES" : "NO");
+    ESP_LOGI(TAG, "OT: T_ch=%.1f T_ret=%.1f T_dhw=%.1f T_out=%.1f",
              ot_data.boiler_temperature, ot_data.return_temperature,
              ot_data.dhw_temperature, ot_data.outside_temperature);
-    ESP_LOGI(TAG, "Params: Mod=%.1f%%, Press=%.1f bar, Flow=%.1f l/min",
-             ot_data.modulation, ot_data.pressure, ot_data.flow_rate);
-    ESP_LOGI(TAG, "=================");
+    ESP_LOGI(TAG, "OT: mod=%.1f%% P=%.1fbar F=%.1fl/min cap=%dkW min=%d%%",
+             ot_data.modulation, ot_data.pressure, ot_data.flow_rate,
+             ot_data.cap_mod.kw, ot_data.cap_mod.min_modulation);
 }
 
 void um_opentherm_event_handler(void *handler_arg, esp_event_base_t base, int32_t id, void *event_data)
@@ -139,33 +142,44 @@ void um_opentherm_event_handler(void *handler_arg, esp_event_base_t base, int32_
  * Вызывается после каждого успешного обмена статусом, поэтому конфигурация
  * остаётся актуальной без отдельного таймера.
  */
-static void um_ot_read_slave_configuration(void)
+static bool um_ot_read_slave_configuration(void)
 {
-    ot_data.slave_config = esp_ot_get_slave_configuration();
+    esp_ot_slave_config_t cfg = esp_ot_get_slave_configuration();
     taskYIELD();
     vTaskDelay(pdMS_TO_TICKS(10));
-    ot_data.slave_ot_version = esp_ot_get_slave_ot_version();
+    float ot_version = esp_ot_get_slave_ot_version();
     taskYIELD();
     vTaskDelay(pdMS_TO_TICKS(10));
-    ot_data.slave_product_version = esp_ot_get_slave_product_version();
+    unsigned long product_version = esp_ot_get_slave_product_version();
     taskYIELD();
     vTaskDelay(pdMS_TO_TICKS(10));
 
-    ESP_LOGI(TAG, "====== MAIN FUNCTIONS ======");
-    ESP_LOGI(TAG, "CONTROL TYPE %s", ot_data.slave_config.control_type == 0 ? "ON/OFF" : "MODULATING");
-    ESP_LOGI(TAG, "DHW %s", ot_data.slave_config.dhw_present ? "SUPPORTED" : "NOT SUPPORTED");
-    ESP_LOGI(TAG, "DHW CONFIG %s", ot_data.slave_config.dhw_config ? "STORAGE TANK" : "INSTANTANEOUS");
-    ESP_LOGI(TAG, "CH2 %s", ot_data.slave_config.ch2_present ? "SUPPORTED" : "NOT SUPPORTED");
-    ESP_LOGI(TAG, "COOLING %s", ot_data.slave_config.cooling_supported ? "SUPPORTED" : "NOT SUPPORTED");
-    ESP_LOGI(TAG, "PUMP CONTROL %s", ot_data.slave_config.pump_control_allowed ? "ALLOWED" : "NOT ALLOWED");
+    /* 0x00000000 — типичный признак неудачного/чужого ответа. */
+    if (product_version == 0)
+    {
+        ESP_LOGW(TAG, "OT slave info invalid: version=%.1f product=0x%08lX",
+                 ot_version, product_version);
+        return false;
+    }
 
-    ESP_LOGI(TAG, "====== SLAVE INFO ======");
-    ESP_LOGI(TAG, "Slave OT Version: %.1f", ot_data.slave_ot_version);
-    ESP_LOGI(TAG, "Slave Version: %08lX", ot_data.slave_product_version);
+    ot_data.slave_config = cfg;
+    ot_data.slave_ot_version = ot_version;
+    ot_data.slave_product_version = product_version;
+
+    ESP_LOGI(TAG, "OT slave: ver=%.1f fw=%08lX",
+             ot_data.slave_ot_version, ot_data.slave_product_version);
+    ESP_LOGI(TAG, "OT features: ctrl=%s dhw=%s/%s ch2=%s cool=%s pump=%s",
+             ot_data.slave_config.control_type == 0 ? "ON/OFF" : "MOD",
+             ot_data.slave_config.dhw_present ? "yes" : "no",
+             ot_data.slave_config.dhw_config ? "STORAGE" : "INSTANT",
+             ot_data.slave_config.ch2_present ? "yes" : "no",
+             ot_data.slave_config.cooling_supported ? "yes" : "no",
+             ot_data.slave_config.pump_control_allowed ? "yes" : "no");
 
     /* ID 1 (control setpoint) обязателен по OpenTherm v2.2 §5.2.
      * Поддержка ID 56 (DHW setpoint) определяется отдельно в detection. */
     ot_data.supported.ch_setpoint = true;
+    return true;
 }
 
 static void um_ot_read_one_sensor(void)
@@ -329,37 +343,119 @@ static void um_ot_read_sensors(void)
     ESP_LOGI(TAG, "========================");
 }
 
+static bool um_ot_read_min_max(open_therm_message_id_t id, esp_ot_min_max_t *out,
+                               const char *name, bool log_invalid)
+{
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        unsigned long response = esp_ot_send_request(
+            esp_ot_build_request(OT_READ_DATA, id, 0));
+
+        if (esp_ot_is_valid_response(response) &&
+            esp_ot_get_data_id(response) == id)
+        {
+            uint16_t result = esp_ot_get_uint(response);
+            uint8_t min = (uint8_t)(result & 0x00FF);
+            uint8_t max = (uint8_t)((result & 0xFF00) >> 8);
+            if (min <= 100 && max <= 100 && min <= max)
+            {
+                out->min = min;
+                out->max = max;
+                return true;
+            }
+            if (attempt == 1 && log_invalid)
+                ESP_LOGW(TAG, "OT %s bounds invalid: min=%d max=%d raw=0x%04X",
+                         name, min, max, result);
+        }
+        else if (attempt == 1 && log_invalid)
+        {
+            ESP_LOGW(TAG, "OT %s bounds invalid response: 0x%08lX id=%d",
+                     name, response, (int)esp_ot_get_data_id(response));
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return false;
+}
+
+static bool um_ot_read_capacity(esp_ot_cap_mod_t *out)
+{
+    for (int attempt = 0; attempt < 3; attempt++)
+    {
+        unsigned long response = esp_ot_send_request(
+            esp_ot_build_request(OT_READ_DATA, MSG_ID_MAX_CAPACITY_MIN_MOD_LEVEL, 0));
+
+        if (esp_ot_is_valid_response(response) &&
+            esp_ot_get_data_id(response) == MSG_ID_MAX_CAPACITY_MIN_MOD_LEVEL)
+        {
+            uint16_t result = esp_ot_get_uint(response);
+            uint8_t min = (uint8_t)(result & 0x00FF);
+            uint8_t kw = (uint8_t)((result & 0xFF00) >> 8);
+            if (kw >= 1 && kw <= 100 && min <= 100)
+            {
+                out->kw = kw;
+                out->min_modulation = min;
+                return true;
+            }
+            if (attempt == 2)
+                ESP_LOGW(TAG, "OT capacity invalid: kw=%d min=%d raw=0x%04X",
+                         kw, min, result);
+        }
+        else if (attempt == 2)
+        {
+            ESP_LOGW(TAG, "OT capacity invalid response: 0x%08lX id=%d",
+                     response, (int)esp_ot_get_data_id(response));
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return false;
+}
+
 /**
  * @brief Периодическое чтение конфигурационных параметров (bounds, capacity)
  */
-static void um_ot_read_configuration(void)
+static bool um_ot_read_configuration(void)
 {
-    // Чтение bounds для CH и DHW
-    ot_data.ch_min_max = esp_ot_get_ch_upper_lower_bounds();
+    bool ok = true;
+
+    esp_ot_min_max_t ch;
+    if (um_ot_read_min_max(MSG_ID_MAX_TSET_UB_MAX_TSET_LB, &ch, "CH", true))
+        ot_data.ch_min_max = ch;
+    else
+        ok = false;
     vTaskDelay(pdMS_TO_TICKS(10));
 
     if (ot_data.slave_config.dhw_present)
     {
-        ot_data.dhw_min_max = esp_ot_get_dhw_upper_lower_bounds();
+        esp_ot_min_max_t dhw;
+        if (um_ot_read_min_max(MSG_ID_TDHW_SET_UBT_DHW_SET_LB, &dhw, "DHW", false))
+            ot_data.dhw_min_max = dhw;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    // Чтение максимальной мощности и минимальной модуляции
-    ot_data.cap_mod = esp_ot_get_max_capacity_min_modulation();
+    esp_ot_cap_mod_t cap;
+    if (um_ot_read_capacity(&cap))
+        ot_data.cap_mod = cap;
+    else
+        ok = false;
     vTaskDelay(pdMS_TO_TICKS(10));
 
-    // Чтение bounds кривой нагрева (для OTC)
-    ot_data.curve_bounds = esp_ot_get_heat_curve_ul_bounds();
-    vTaskDelay(pdMS_TO_TICKS(10));
+    esp_ot_min_max_t curve;
+    if (um_ot_read_min_max(MSG_ID_OTC_HEAT_CURVE_UL_BOUNDS, &curve, "curve", false))
+        ot_data.curve_bounds = curve;
+
+    if (ok)
+    {
+        ESP_LOGI(TAG, "OT config: CH=%d..%d DHW=%d..%d cap=%dkW min=%d%% curve=%d..%d",
+                 ot_data.ch_min_max.min, ot_data.ch_min_max.max,
+                 ot_data.dhw_min_max.min, ot_data.dhw_min_max.max,
+                 ot_data.cap_mod.kw, ot_data.cap_mod.min_modulation,
+                 ot_data.curve_bounds.min, ot_data.curve_bounds.max);
+    }
 
     // Чтение максимальной уставки UM_OTRM_
     // ot_data.ch_max_setpoint = esp_ot_get_ch_max_setpoint();
 
-    ESP_LOGI(TAG, "Configuration: CH bounds [%d..%d]°C, DHW bounds [%d..%d]°C",
-             ot_data.ch_min_max.min, ot_data.ch_min_max.max,
-             ot_data.dhw_min_max.min, ot_data.dhw_min_max.max);
-    ESP_LOGI(TAG, "Capacity: %d kW, Min modulation: %d%%",
-             ot_data.cap_mod.kw, ot_data.cap_mod.min_modulation);
+    return ok;
 }
 
 /**
@@ -598,10 +694,15 @@ void um_opentherm_control_task_handler(void *pvParameter)
 
     // Флаги состояния
     bool config_read_done = false;
+    bool slave_read_done = false;
     bool last_enabled_state = false;
     TickType_t last_nvs_check_time = xTaskGetTickCount();
-    TickType_t last_config_read = 0;
+    TickType_t last_slave_attempt = 0;
+    TickType_t last_slave_success = 0;
+    TickType_t last_config_attempt = 0;
+    TickType_t last_config_success = 0;
     TickType_t last_status_print = 0;
+    int comm_ok_count = 0;
 
     ESP_LOGI(TAG, "OpenTherm control task started");
 
@@ -648,6 +749,8 @@ void um_opentherm_control_task_handler(void *pvParameter)
         if (um_ot_response_ok())
         {
             TickType_t now = xTaskGetTickCount();
+            if (comm_ok_count < 10)
+                comm_ok_count++;
 
             /* Сброс и чтение деталей ошибки — только здесь, в задаче OT. */
             if (reset_requested)
@@ -655,16 +758,44 @@ void um_opentherm_control_task_handler(void *pvParameter)
             else
                 um_ot_refresh_faults(false);
 
-            /* Паспортные данные котла (версия, поддерживаемые функции) и
-             * границы/мощность читаем один раз и обновляем раз в час.
-             * Раньше это делалось каждый цикл и забивало журнал. */
-            if (!config_read_done ||
-                (now - last_config_read) >= pdMS_TO_TICKS(OT_CONFIG_READ_INTERVAL_MS))
+            /* Паспорт котла и конфигурацию читаем после нескольких успешных
+             * обменов, чтобы дать шине устояться. При ошибке — повтор через
+             * 30 секунд, при успехе — обновление раз в 30/60 минут. */
+            if (comm_ok_count >= 5)
             {
-                um_ot_read_slave_configuration();
-                um_ot_read_configuration();
-                config_read_done = true;
-                last_config_read = now;
+                if ((!slave_read_done ||
+                     (now - last_slave_success) >= pdMS_TO_TICKS(OT_SLAVE_REFRESH_MS)) &&
+                    (last_slave_attempt == 0 ||
+                     (now - last_slave_attempt) >= pdMS_TO_TICKS(OT_CONFIG_RETRY_MS)))
+                {
+                    last_slave_attempt = now;
+                    if (um_ot_read_slave_configuration())
+                    {
+                        bool first_slave_read = !slave_read_done;
+                        slave_read_done = true;
+                        last_slave_success = now;
+                        if (first_slave_read)
+                        {
+                            /* После паспорта котла нужен повтор конфигурации,
+                             * чтобы прочитать DHW bounds с учётом dhw_present. */
+                            config_read_done = false;
+                            last_config_attempt = 0;
+                        }
+                    }
+                }
+
+                if ((!config_read_done ||
+                     (now - last_config_success) >= pdMS_TO_TICKS(OT_CONFIG_READ_INTERVAL_MS)) &&
+                    (last_config_attempt == 0 ||
+                     (now - last_config_attempt) >= pdMS_TO_TICKS(OT_CONFIG_RETRY_MS)))
+                {
+                    last_config_attempt = now;
+                    if (um_ot_read_configuration())
+                    {
+                        config_read_done = true;
+                        last_config_success = now;
+                    }
+                }
             }
 
             if (!supported_detected)
@@ -683,6 +814,13 @@ void um_opentherm_control_task_handler(void *pvParameter)
             //  Всегда отправляем уставки
             esp_ot_set_boiler_temperature(targetCHTemp);
             esp_ot_set_dhw_setpoint(targetDHWTemp);
+
+            int mod = pending_modulation;
+            if (mod >= 0)
+            {
+                pending_modulation = -1;
+                esp_ot_set_modulation_level(mod);
+            }
 
             // Читаем ОДИН сенсор за цикл (по очереди)
             switch (sensor_step)
@@ -765,7 +903,6 @@ void um_ot_set_ch_setpoint(uint8_t temp)
     targetCHTemp = temp;
     ot_data.ch_sp = targetCHTemp;
     um_nvs_write_i8(UM_NVS_KEY_OT_CH_SETPOINT, targetCHTemp);
-    um_ot_send_master_status();
     ESP_LOGI(TAG, "CH temperature requested: %.0f°C", temp);
 }
 
@@ -991,12 +1128,8 @@ void um_ot_set_modulation_level(int level)
 
     um_nvs_write_i8(UM_NVS_KEY_OT_MOD, level);
     ot_data.mod = level;
-    ESP_LOGI(TAG, "Modulation level set: %d%%", level);
-
-    if (otEnabled && ot_data.ready)
-    {
-        esp_ot_set_modulation_level(level);
-    }
+    pending_modulation = level;
+    ESP_LOGI(TAG, "Modulation level queued: %d%%", level);
 }
 
 void um_ot_set_heat_curve_ratio(int ratio)
