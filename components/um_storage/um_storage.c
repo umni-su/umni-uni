@@ -16,11 +16,72 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
+#include "esp_system.h"
 #include "um_storage.h"
 
 static const char *TAG_STORAGE = "storage";
 
 static char s_base_path[32] = "/spiffs"; // same as in partitions.csv
+static char s_partition_label[17] = {0};
+
+static const char *storage_partition_label(void)
+{
+    return s_partition_label[0] ? s_partition_label : NULL;
+}
+
+static void log_storage_state(const char *context)
+{
+    size_t total = 0;
+    size_t used = 0;
+    esp_err_t info = esp_spiffs_info(storage_partition_label(), &total, &used);
+    if (info == ESP_OK)
+    {
+        ESP_LOGE(TAG_STORAGE, "%s: SPIFFS used=%u total=%u, heap=%u",
+                 context,
+                 (unsigned)used,
+                 (unsigned)total,
+                 (unsigned)esp_get_free_heap_size());
+    }
+    else
+    {
+        ESP_LOGE(TAG_STORAGE, "%s: SPIFFS info failed (%s), heap=%u",
+                 context,
+                 esp_err_to_name(info),
+                 (unsigned)esp_get_free_heap_size());
+    }
+}
+
+/**
+ * @brief Попытаться восстановить внутреннее состояние SPIFFS.
+ *
+ * EIO от fopen/записи в SPIFFS — это, как правило, не «убитый» флеш,
+ * а неконсистентное состояние файловой системы в RAM (GC, unfinished
+ * запись, нехватка file descriptors). esp_spiffs_check() чинит такие
+ * состояния без перезагрузки.
+ */
+static esp_err_t recover_spiffs(const char *context)
+{
+    log_storage_state(context);
+
+    ESP_LOGW(TAG_STORAGE, "%s: running SPIFFS_check", context);
+    esp_err_t err = esp_spiffs_check(storage_partition_label());
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG_STORAGE, "%s: SPIFFS_check failed: %s",
+                 context, esp_err_to_name(err));
+        return err;
+    }
+
+    err = esp_spiffs_gc(storage_partition_label(), 8192);
+    if (err != ESP_OK && err != ESP_ERR_NOT_FINISHED)
+    {
+        ESP_LOGW(TAG_STORAGE, "%s: SPIFFS_gc failed: %s",
+                 context, esp_err_to_name(err));
+    }
+
+    ESP_LOGW(TAG_STORAGE, "%s: SPIFFS recovery completed", context);
+    return ESP_OK;
+}
 
 esp_err_t um_storage_init(
     const char* base_path, 
@@ -33,6 +94,13 @@ esp_err_t um_storage_init(
     if (base_path != NULL) {
         strncpy(s_base_path, base_path, sizeof(s_base_path) - 1);
         s_base_path[sizeof(s_base_path) - 1] = '\0';
+    }
+
+    if (partition_label != NULL) {
+        strncpy(s_partition_label, partition_label, sizeof(s_partition_label) - 1);
+        s_partition_label[sizeof(s_partition_label) - 1] = '\0';
+    } else {
+        s_partition_label[0] = '\0';
     }
     
     esp_vfs_spiffs_conf_t conf = {
@@ -111,19 +179,60 @@ esp_err_t um_storage_write_file(const char* file_path, const char* data)
         ESP_LOGE(TAG_STORAGE, "Invalid data");
         return ESP_FAIL;
     }
-    
-    FILE* f = fopen(file_path, "w");
-    if (f == NULL) {
-        ESP_LOGE(TAG_STORAGE, "Failed to open file for writing: %s (errno=%d: %s)",
-                 file_path, errno, strerror(errno));
+
+    const size_t data_len = strlen(data);
+
+    /* Две попытки: вторая — после попытки вылечить внутреннее состояние SPIFFS. */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        errno = 0;
+        FILE* f = fopen(file_path, "w");
+        if (f == NULL) {
+            ESP_LOGE(TAG_STORAGE, "Failed to open file for writing: %s (errno=%d: %s)",
+                     file_path, errno, strerror(errno));
+            if (attempt == 0 && recover_spiffs("open for write") == ESP_OK) {
+                continue;
+            }
+            return ESP_FAIL;
+        }
+
+        size_t written = fwrite(data, 1, data_len, f);
+        int flush_err = 0;
+        int sync_err = 0;
+        int close_err = 0;
+        bool ok = (written == data_len);
+
+        flush_err = fflush(f);
+        if (flush_err != 0) {
+            ok = false;
+        }
+
+        sync_err = fsync(fileno(f));
+        if (sync_err != 0) {
+            ok = false;
+        }
+
+        close_err = fclose(f);
+        if (close_err != 0) {
+            ok = false;
+        }
+
+        if (ok) {
+            ESP_LOGD(TAG_STORAGE, "Wrote %u bytes to %s", (unsigned)written, file_path);
+            return ESP_OK;
+        }
+
+        ESP_LOGE(TAG_STORAGE,
+                 "Failed to write %s: written=%u/%u fflush=%d fsync=%d fclose=%d errno=%d (%s)",
+                 file_path, (unsigned)written, (unsigned)data_len,
+                 flush_err, sync_err, close_err, errno, strerror(errno));
+
+        if (attempt == 0 && recover_spiffs("write") == ESP_OK) {
+            continue;
+        }
         return ESP_FAIL;
     }
-    
-    size_t bytes_written = fprintf(f, "%s", data);
-    fclose(f);
-    
-    ESP_LOGD(TAG_STORAGE, "Wrote %d bytes to %s", bytes_written, file_path);
-    return ESP_OK;
+
+    return ESP_FAIL;
 }
 
 esp_err_t um_storage_append_file(const char* file_path, const char* data)

@@ -608,7 +608,7 @@ void app_main(void)
     um_capabilities_init();
     um_events_init();
     um_nvs_init();
-    um_storage_init("/spiffs", NULL, 5, true);
+    um_storage_init("/spiffs", NULL, 8, true);
     /* Константы нужны правилам автоматизаций уже при их загрузке. */
     um_consts_init();
 #if UM_FEATURE_ENABLED(LOG)
