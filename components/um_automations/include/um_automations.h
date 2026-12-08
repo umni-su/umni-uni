@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "cJSON.h"
+#include "um_consts.h"
 
 #ifdef __cplusplus
 extern "C"
@@ -29,6 +30,9 @@ extern "C"
         UM_AUTO_OP_LESS_EQUAL
     } um_automation_op_t;
 
+    /* Терм сравнивает значение константы (поле "const"), а не датчика. */
+    #define UM_AUTO_TERM_SOURCE_CONST 0x01
+
     /**
      * Одно условие. peer_idx == 0 означает локальное устройство,
      * иначе — индекс в таблице peer-ов автоматизаций.
@@ -36,15 +40,18 @@ extern "C"
     typedef struct
     {
         uint8_t peer_idx;
+        uint8_t flags;    // UM_AUTO_TERM_SOURCE_CONST
         uint32_t cap;     // UM_CAP_*
-        char subtype[32]; // serial onewire, "ch"/"dhw" и т.д.
+        char subtype[32]; // serial onewire, "ch"/"dhw", имя константы-источника
         um_automation_op_t op;
-        double value;      // Пороговое значение
+        double value;      // Пороговое значение (если value_const пуст)
         double hysteresis; // Гистерезис, 0 = выключен
         /* Необязательные границы правдоподобного значения.
          * NAN — граница не задана, проверка не выполняется. */
         double min_value;
         double max_value;
+        /* Имя локальной константы в правой части сравнения ("" = литерал). */
+        char value_const[UM_CONSTS_NAME_MAX];
     } um_automation_term_t;
 
     /** Условие правила: тип any (ИЛИ) или all (И), список условий в if.rules. */
@@ -87,6 +94,21 @@ extern "C"
      * @brief Перезагрузить правила из файла
      */
     esp_err_t um_automations_reload(void);
+
+    /**
+     * @brief Применить правила после инициализации исполнительных устройств.
+     *
+     * Засевает термы, построенные только на константах ("const"), и выполняет
+     * первое вычисление. Нужно вызывать после um_dio_init()/um_ot_init(),
+     * иначе правила без событий датчиков не сработают до первого события.
+     */
+    esp_err_t um_automations_apply_initial(void);
+
+    /**
+     * @brief Ссылается ли хотя бы одно правило на константу.
+     *        Используется REST API, чтобы не удалить используемую константу.
+     */
+    bool um_automations_has_const_ref(const char *name);
 
     /**
      * @brief Сохранить текущие правила в файл

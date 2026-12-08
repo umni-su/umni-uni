@@ -25,6 +25,7 @@
 #include "um_capabilities.h"
 #include "um_sockets.h"
 #include "um_automations.h"
+#include "um_consts.h"
 
 #if UM_FEATURE_ENABLED(CRON)
 #include "um_cron.h"
@@ -1203,6 +1204,31 @@ static esp_err_t um_webserver_validate_automation_rule(cJSON *input)
         ESP_LOGW(REST_TAG, "Automation condition requires 'type' (any|all) and non-empty 'rules' array");
         return ESP_ERR_INVALID_ARG;
     }
+
+    /* Строка в value и поле const ссылаются на локальные константы. */
+    int term_count = cJSON_GetArraySize(rules);
+    for (int i = 0; i < term_count; i++)
+    {
+        cJSON *term = cJSON_GetArrayItem(rules, i);
+        if (!cJSON_IsObject(term))
+            return ESP_ERR_INVALID_ARG;
+
+        cJSON *value = cJSON_GetObjectItem(term, "value");
+        if (cJSON_IsString(value) && !um_consts_exists(value->valuestring))
+        {
+            ESP_LOGW(REST_TAG, "Unknown const in condition value: %s",
+                     value->valuestring);
+            return ESP_ERR_INVALID_ARG;
+        }
+
+        cJSON *const_item = cJSON_GetObjectItem(term, "const");
+        if (cJSON_IsString(const_item) && !um_consts_exists(const_item->valuestring))
+        {
+            ESP_LOGW(REST_TAG, "Unknown const condition source: %s",
+                     const_item->valuestring);
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
     return ESP_OK;
 }
 #endif
@@ -1440,6 +1466,29 @@ static esp_err_t um_webserver_put_cron(httpd_req_t *req, cJSON *input, cJSON **o
     if (!cJSON_IsArray(input))
         return ESP_ERR_INVALID_ARG;
 
+    /* Строковые уставки ch_sp/dhw_sp ссылаются на локальные константы. */
+    int rule_count = cJSON_GetArraySize(input);
+    for (int i = 0; i < rule_count; i++)
+    {
+        cJSON *rule = cJSON_GetArrayItem(input, i);
+        cJSON *actions = cJSON_GetObjectItem(rule, "actions");
+        cJSON *ot = actions ? cJSON_GetObjectItem(actions, "opentherm") : NULL;
+        if (!cJSON_IsObject(ot))
+            continue;
+
+        static const char *setpoint_keys[] = {"ch_sp", "dhw_sp"};
+        for (size_t k = 0; k < sizeof(setpoint_keys) / sizeof(setpoint_keys[0]); k++)
+        {
+            cJSON *value = cJSON_GetObjectItem(ot, setpoint_keys[k]);
+            if (cJSON_IsString(value) && !um_consts_exists(value->valuestring))
+            {
+                ESP_LOGW(REST_TAG, "Unknown const in cron %s: %s",
+                         setpoint_keys[k], value->valuestring);
+                return ESP_ERR_INVALID_ARG;
+            }
+        }
+    }
+
     esp_err_t err = um_cron_set_config(input);
     if (err != ESP_OK)
     {
@@ -1455,6 +1504,146 @@ static esp_err_t um_webserver_put_cron(httpd_req_t *req, cJSON *input, cJSON **o
     (void)output;
     return ESP_ERR_NOT_SUPPORTED;
 #endif
+}
+
+/* ------------------------------------------------------------------ */
+/* Именованные константы (um_consts)                                   */
+/* ------------------------------------------------------------------ */
+
+static bool const_name_from_uri(const char *uri, char *out, size_t out_len)
+{
+    if (!uri || !out || out_len == 0)
+        return false;
+    const char *slash = strrchr(uri, '/');
+    if (!slash || !slash[1])
+        return false;
+    size_t len = strlen(slash + 1);
+    if (len >= out_len)
+        return false;
+    memcpy(out, slash + 1, len + 1);
+    return true;
+}
+
+/**
+ * @brief GET /api/consts - все константы
+ */
+static esp_err_t um_webserver_get_consts(httpd_req_t *req, cJSON **output)
+{
+    (void)req;
+    char *json = um_consts_get_json();
+    if (!json)
+    {
+        *output = cJSON_CreateArray();
+        return ESP_OK;
+    }
+
+    cJSON *arr = cJSON_Parse(json);
+    free(json);
+    if (!cJSON_IsArray(arr))
+    {
+        cJSON_Delete(arr);
+        *output = cJSON_CreateArray();
+        return ESP_OK;
+    }
+
+    *output = arr;
+    return ESP_OK;
+}
+
+/**
+ * @brief GET /api/consts/{name}
+ */
+static esp_err_t um_webserver_get_const(httpd_req_t *req, cJSON **output)
+{
+    char name[UM_CONSTS_NAME_MAX];
+    if (!const_name_from_uri(req->uri, name, sizeof(name)))
+        return ESP_ERR_INVALID_ARG;
+
+    um_const_t c;
+    esp_err_t err = um_consts_get(name, &c);
+    if (err != ESP_OK)
+        return err;
+
+    cJSON *obj = um_consts_to_json(&c);
+    if (!obj)
+        return ESP_ERR_NO_MEM;
+
+    *output = obj;
+    return ESP_OK;
+}
+
+/**
+ * @brief POST /api/consts - создать константу
+ */
+static esp_err_t um_webserver_post_consts(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+    (void)req;
+    esp_err_t err = um_consts_add(input);
+    if (err != ESP_OK)
+        return err;
+
+    *output = cJSON_CreateObject();
+    if (!*output)
+        return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(*output, "message", "Const added successfully");
+    return ESP_OK;
+}
+
+/**
+ * @brief PUT /api/consts/{name} - значение и/или метаданные
+ */
+static esp_err_t um_webserver_put_consts(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+    char name[UM_CONSTS_NAME_MAX];
+    if (!const_name_from_uri(req->uri, name, sizeof(name)))
+        return ESP_ERR_INVALID_ARG;
+
+    esp_err_t err = um_consts_update(name, input);
+    if (err != ESP_OK)
+        return err;
+
+    *output = cJSON_CreateObject();
+    if (!*output)
+        return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(*output, "message", "Const updated successfully");
+    return ESP_OK;
+}
+
+/**
+ * @brief DELETE /api/consts/{name}
+ *
+ * Удаление запрещено, если константа используется правилами или cron.
+ */
+static esp_err_t um_webserver_delete_consts(httpd_req_t *req, cJSON **output)
+{
+    char name[UM_CONSTS_NAME_MAX];
+    if (!const_name_from_uri(req->uri, name, sizeof(name)))
+        return ESP_ERR_INVALID_ARG;
+
+#if UM_FEATURE_ENABLED(AUTOMATIONS)
+    if (um_automations_has_const_ref(name))
+    {
+        ESP_LOGW(REST_TAG, "Const %s is used by automations", name);
+        return ESP_ERR_INVALID_STATE;
+    }
+#endif
+#if UM_FEATURE_ENABLED(CRON)
+    if (um_cron_has_const_ref(name))
+    {
+        ESP_LOGW(REST_TAG, "Const %s is used by cron", name);
+        return ESP_ERR_INVALID_STATE;
+    }
+#endif
+
+    esp_err_t err = um_consts_remove(name);
+    if (err != ESP_OK)
+        return err;
+
+    *output = cJSON_CreateObject();
+    if (!*output)
+        return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(*output, "message", "Const deleted successfully");
+    return ESP_OK;
 }
 
 /**
@@ -2824,6 +3013,12 @@ esp_err_t um_webserver_start(void)
 
     um_webserver_register_get("/api/cron", um_webserver_get_cron);
     um_webserver_register_put("/api/cron", um_webserver_put_cron);
+
+    um_webserver_register_get("/api/consts", um_webserver_get_consts);
+    um_webserver_register_post("/api/consts", um_webserver_post_consts);
+    um_webserver_register_get("/api/consts/*", um_webserver_get_const);
+    um_webserver_register_put("/api/consts/*", um_webserver_put_consts);
+    um_webserver_register_delete("/api/consts/*", um_webserver_delete_consts);
 
 #if UM_FEATURE_ENABLED(TRUST)
     um_webserver_register_get("/api/trust/pairs", um_trust_ws_pairs_list);

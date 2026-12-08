@@ -637,6 +637,7 @@ build/                         артефакты сборки (в git не хр
 | `um_adc_common`, `um_adc`, `um_ntc` | аналоговые входы и NTC |
 | `um_onewire`, `um_opentherm`, `um_rf433` | 1-Wire (DS18x20), OpenTherm, RF433 |
 | `um_automations` | автоматизации |
+| `um_consts` | именованные константы (уставки, режимы, флаги) |
 | `um_cron`, `um_helpers` | планировщик по расписанию (только после NTP), SNTP, mDNS, время |
 
 Подробности по API — в `README.md` соответствующего компонента.

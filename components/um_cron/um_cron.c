@@ -20,6 +20,7 @@ static const char *TAG = "cron";
 #include "um_storage.h"
 #include "um_capabilities.h"
 #include "um_helpers.h"
+#include "um_consts.h"
 
 #if UM_FEATURE_ENABLED(OUTPUTS)
 #include "um_dio.h"
@@ -57,6 +58,7 @@ typedef struct
     uint8_t subtype;
     uint8_t kind;
     uint8_t value;
+    uint8_t cref; // 0 = литерал, иначе индекс+1 в таблице имён констант
 } um_cron_action_t;
 
 typedef struct
@@ -76,6 +78,17 @@ typedef struct
 static um_cron_rule_t s_rules[UM_CRON_MAX_RULES];
 static um_cron_rule_t s_tx_rules[UM_CRON_MAX_RULES];
 static uint8_t s_rule_count = 0;
+
+/* Таблица имён констант, на которые ссылаются уставки. */
+static char s_refs[UM_CONSTS_MAX][UM_CONSTS_NAME_MAX];
+static char s_tx_refs[UM_CONSTS_MAX][UM_CONSTS_NAME_MAX];
+/* Снимок ссылок на минуту срабатывания, чтобы смена конфига не влияла
+ * на уже собранный snapshot действий. */
+static char s_exec_refs[UM_CONSTS_MAX][UM_CONSTS_NAME_MAX];
+static uint8_t s_ref_count = 0;
+static uint8_t s_tx_ref_count = 0;
+static uint8_t s_exec_ref_count = 0;
+
 static SemaphoreHandle_t s_lock = NULL;
 static TaskHandle_t s_task = NULL;
 static int64_t s_last_minute = -1;
@@ -317,7 +330,43 @@ static const char *safe_cap_name(um_capability_t cap)
     return name ? name : "unknown";
 }
 
-static esp_err_t fill_action(um_capability_t cap, uint8_t subtype, uint8_t kind,
+typedef struct
+{
+    um_cron_rule_t *rule;
+    char (*refs)[UM_CONSTS_NAME_MAX];
+    uint8_t *ref_count;
+} cron_parse_ctx_t;
+
+static int ref_intern(cron_parse_ctx_t *ctx, const char *name)
+{
+    if (!ctx || !ctx->refs || !ctx->ref_count || !name || !name[0])
+        return -1;
+    if (strlen(name) >= UM_CONSTS_NAME_MAX)
+    {
+        ESP_LOGW(TAG, "Const name is too long: %s", name);
+        return -1;
+    }
+    if (!um_consts_exists(name))
+    {
+        ESP_LOGW(TAG, "Unknown const in cron action: %s", name);
+        return -1;
+    }
+    for (uint8_t i = 0; i < *ctx->ref_count; i++)
+    {
+        if (strcmp(ctx->refs[i], name) == 0)
+            return (int)i;
+    }
+    if (*ctx->ref_count >= UM_CONSTS_MAX)
+    {
+        ESP_LOGW(TAG, "Too many const references (max %d)", UM_CONSTS_MAX);
+        return -1;
+    }
+    strlcpy(ctx->refs[*ctx->ref_count], name, UM_CONSTS_NAME_MAX);
+    return (int)(*ctx->ref_count)++;
+}
+
+static esp_err_t fill_action(cron_parse_ctx_t *ctx, um_capability_t cap,
+                             uint8_t subtype, uint8_t kind,
                              cJSON *value, um_cron_action_t *dst)
 {
     if (!um_capabilities_has(cap))
@@ -351,9 +400,21 @@ static esp_err_t fill_action(um_capability_t cap, uint8_t subtype, uint8_t kind,
     }
     else
     {
+        /* Строка в уставке — имя локальной константы, значение берётся
+         * в момент срабатывания расписания. */
+        if (cJSON_IsString(value) && value->valuestring && value->valuestring[0])
+        {
+            int ref = ref_intern(ctx, value->valuestring);
+            if (ref < 0)
+                return ESP_ERR_INVALID_ARG;
+            dst->cref = (uint8_t)(ref + 1);
+            dst->value = 0;
+            return ESP_OK;
+        }
         if (!cJSON_IsNumber(value))
         {
-            ESP_LOGW(TAG, "Setpoint for %s must be a number", safe_cap_name(cap));
+            ESP_LOGW(TAG, "Setpoint for %s must be a number or const name",
+                     safe_cap_name(cap));
             return ESP_ERR_INVALID_ARG;
         }
         int temp = (int)value->valuedouble;
@@ -366,27 +427,31 @@ static esp_err_t fill_action(um_capability_t cap, uint8_t subtype, uint8_t kind,
     return ESP_OK;
 }
 
-static esp_err_t add_action(um_cron_rule_t *rule, um_capability_t cap,
+static esp_err_t add_action(cron_parse_ctx_t *ctx, um_capability_t cap,
                             uint8_t subtype, uint8_t kind, cJSON *value)
 {
+    um_cron_rule_t *rule = ctx ? ctx->rule : NULL;
+    if (!rule)
+        return ESP_ERR_INVALID_ARG;
     if (rule->action_count >= UM_CRON_MAX_ACTIONS)
     {
         ESP_LOGW(TAG, "Too many actions in rule %s, skipping", rule->name);
         return ESP_ERR_NO_MEM;
     }
     um_cron_action_t dst;
-    esp_err_t err = fill_action(cap, subtype, kind, value, &dst);
+    esp_err_t err = fill_action(ctx, cap, subtype, kind, value, &dst);
     if (err != ESP_OK)
         return err;
     rule->actions[rule->action_count++] = dst;
     return ESP_OK;
 }
 
-static esp_err_t parse_actions(cJSON *actions, um_cron_rule_t *rule)
+static esp_err_t parse_actions(cJSON *actions, cron_parse_ctx_t *ctx)
 {
-    if (!cJSON_IsObject(actions))
+    if (!cJSON_IsObject(actions) || !ctx || !ctx->rule)
         return ESP_ERR_INVALID_ARG;
 
+    um_cron_rule_t *rule = ctx->rule;
     for (cJSON *item = actions->child; item; item = item->next)
     {
         const char *key = item->string;
@@ -410,7 +475,7 @@ static esp_err_t parse_actions(cJSON *actions, um_cron_rule_t *rule)
                              rule->name, ot->string ? ot->string : "?");
                     continue;
                 }
-                add_action(rule, UM_CAP_OPENTHERM, subtype, kind, ot);
+                add_action(ctx, UM_CAP_OPENTHERM, subtype, kind, ot);
                 if (rule->action_count >= UM_CRON_MAX_ACTIONS)
                     break;
             }
@@ -425,7 +490,7 @@ static esp_err_t parse_actions(cJSON *actions, um_cron_rule_t *rule)
                 ESP_LOGW(TAG, "Rule %s: unknown action capability %s", rule->name, key);
                 continue;
             }
-            add_action(rule, cap, subtype, kind, item);
+            add_action(ctx, cap, subtype, kind, item);
         }
         if (rule->action_count >= UM_CRON_MAX_ACTIONS)
             break;
@@ -433,11 +498,12 @@ static esp_err_t parse_actions(cJSON *actions, um_cron_rule_t *rule)
     return rule->action_count > 0 ? ESP_OK : ESP_ERR_INVALID_ARG;
 }
 
-static esp_err_t parse_rule(cJSON *item, um_cron_rule_t *out)
+static esp_err_t parse_rule(cJSON *item, um_cron_rule_t *out, cron_parse_ctx_t *ctx)
 {
-    if (!cJSON_IsObject(item) || !out)
+    if (!cJSON_IsObject(item) || !out || !ctx)
         return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
+    ctx->rule = out;
 
     cJSON *name = cJSON_GetObjectItem(item, "name");
     if (!cJSON_IsString(name) || !name->valuestring[0])
@@ -455,7 +521,33 @@ static esp_err_t parse_rule(cJSON *item, um_cron_rule_t *out)
         ESP_LOGW(TAG, "Rule %s: invalid cron expression", out->name);
         return ESP_ERR_INVALID_ARG;
     }
-    return parse_actions(cJSON_GetObjectItem(item, "actions"), out);
+    return parse_actions(cJSON_GetObjectItem(item, "actions"), ctx);
+}
+
+static bool resolve_setpoint(const um_cron_action_t *action, uint8_t *out)
+{
+    if (!action || !out)
+        return false;
+    int value = action->value;
+    if (action->cref)
+    {
+        if (action->cref > s_exec_ref_count)
+            return false;
+        const char *name = s_exec_refs[action->cref - 1];
+        double v = 0.0;
+        if (um_consts_get_value(name, &v) != ESP_OK)
+        {
+            ESP_LOGW(TAG, "Const %s is not found, setpoint skipped", name);
+            return false;
+        }
+        value = (int)v;
+    }
+    if (value < 0)
+        value = 0;
+    if (value > 100)
+        value = 100;
+    *out = (uint8_t)value;
+    return true;
 }
 
 static void execute_action(const um_cron_action_t *action)
@@ -539,11 +631,19 @@ static void execute_action(const um_cron_action_t *action)
             }
             break;
         case SUB_CH_SP:
-            um_ot_set_ch_setpoint(action->value);
+        {
+            uint8_t setpoint = 0;
+            if (resolve_setpoint(action, &setpoint))
+                um_ot_set_ch_setpoint(setpoint);
             break;
+        }
         case SUB_DHW_SP:
-            um_ot_set_dhw_setpoint(action->value);
+        {
+            uint8_t setpoint = 0;
+            if (resolve_setpoint(action, &setpoint))
+                um_ot_set_dhw_setpoint(setpoint);
             break;
+        }
         default:
             break;
         }
@@ -624,6 +724,8 @@ static void cron_task(void *arg)
                     snapshot[total++] = s_rules[i].actions[j];
                 }
             }
+            memcpy(s_exec_refs, s_refs, sizeof(s_refs));
+            s_exec_ref_count = s_ref_count;
             xSemaphoreGive(s_lock);
         }
         else
@@ -652,10 +754,13 @@ static void clear_rules(void)
 {
     memset(s_rules, 0, sizeof(s_rules));
     s_rule_count = 0;
+    memset(s_refs, 0, sizeof(s_refs));
+    s_ref_count = 0;
     s_skip_minute = true;
 }
 
-static cJSON *build_actions_json_locked(const um_cron_rule_t *rule)
+static cJSON *build_actions_json_locked(const um_cron_rule_t *rule,
+                                        char (*refs)[UM_CONSTS_NAME_MAX])
 {
     cJSON *obj = cJSON_CreateObject();
     if (!obj)
@@ -665,6 +770,14 @@ static cJSON *build_actions_json_locked(const um_cron_rule_t *rule)
     for (uint8_t i = 0; i < rule->action_count; i++)
     {
         const um_cron_action_t *action = &rule->actions[i];
+        const char *ref_name = NULL;
+        if (action->cref)
+        {
+            if (!refs || action->cref > UM_CONSTS_MAX)
+                continue;
+            ref_name = refs[action->cref - 1];
+        }
+
         if (action->cap == UM_CAP_OPENTHERM)
         {
             const char *key = subtype_key(action->subtype);
@@ -681,6 +794,8 @@ static cJSON *build_actions_json_locked(const um_cron_rule_t *rule)
                 cJSON_AddStringToObject(ot, key, "toggle");
             else if (action->kind == ACT_BOOL)
                 cJSON_AddBoolToObject(ot, key, action->value != 0);
+            else if (ref_name)
+                cJSON_AddStringToObject(ot, key, ref_name);
             else
                 cJSON_AddNumberToObject(ot, key, action->value);
         }
@@ -691,6 +806,8 @@ static cJSON *build_actions_json_locked(const um_cron_rule_t *rule)
                 cJSON_AddStringToObject(obj, key, "toggle");
             else if (action->kind == ACT_BOOL)
                 cJSON_AddBoolToObject(obj, key, action->value != 0);
+            else if (ref_name)
+                cJSON_AddStringToObject(obj, key, ref_name);
             else
                 cJSON_AddNumberToObject(obj, key, action->value);
         }
@@ -698,7 +815,8 @@ static cJSON *build_actions_json_locked(const um_cron_rule_t *rule)
     return obj;
 }
 
-static cJSON *build_rules_json(const um_cron_rule_t *rules, uint8_t count)
+static cJSON *build_rules_json(const um_cron_rule_t *rules, uint8_t count,
+                               char (*refs)[UM_CONSTS_NAME_MAX])
 {
     cJSON *root = cJSON_CreateArray();
     if (!root)
@@ -713,7 +831,7 @@ static cJSON *build_rules_json(const um_cron_rule_t *rules, uint8_t count)
         cJSON_AddStringToObject(obj, "name", rule->name);
         cJSON_AddBoolToObject(obj, "active", (rule->flags & FLAG_ACTIVE) != 0);
         cJSON_AddStringToObject(obj, "cron", rule->expr);
-        cJSON *actions = build_actions_json_locked(rule);
+        cJSON *actions = build_actions_json_locked(rule, refs);
         if (actions)
             cJSON_AddItemToObject(obj, "actions", actions);
         cJSON_AddItemToArray(root, obj);
@@ -721,12 +839,15 @@ static cJSON *build_rules_json(const um_cron_rule_t *rules, uint8_t count)
     return root;
 }
 
-static esp_err_t parse_config(cJSON *root, um_cron_rule_t *tmp, uint8_t *out_count)
+static esp_err_t parse_config(cJSON *root, um_cron_rule_t *tmp,
+                              char (*refs)[UM_CONSTS_NAME_MAX],
+                              uint8_t *ref_count, uint8_t *out_count)
 {
-    if (!cJSON_IsArray(root))
+    if (!cJSON_IsArray(root) || !tmp || !refs || !ref_count || !out_count)
         return ESP_ERR_INVALID_ARG;
 
     uint8_t count = 0;
+    uint8_t refs_used = 0;
     int size = cJSON_GetArraySize(root);
     if (size > UM_CRON_MAX_RULES)
     {
@@ -737,7 +858,12 @@ static esp_err_t parse_config(cJSON *root, um_cron_rule_t *tmp, uint8_t *out_cou
     for (int i = 0; i < size; i++)
     {
         um_cron_rule_t rule;
-        if (parse_rule(cJSON_GetArrayItem(root, i), &rule) != ESP_OK)
+        cron_parse_ctx_t ctx = {
+            .rule = &rule,
+            .refs = refs,
+            .ref_count = &refs_used,
+        };
+        if (parse_rule(cJSON_GetArrayItem(root, i), &rule, &ctx) != ESP_OK)
         {
             ESP_LOGW(TAG, "Skipping invalid rule #%d", i);
             continue;
@@ -746,6 +872,7 @@ static esp_err_t parse_config(cJSON *root, um_cron_rule_t *tmp, uint8_t *out_cou
     }
 
     *out_count = count;
+    *ref_count = refs_used;
     return ESP_OK;
 }
 
@@ -755,7 +882,8 @@ static esp_err_t apply_config(cJSON *root)
         return ESP_ERR_TIMEOUT;
 
     uint8_t count = 0;
-    esp_err_t err = parse_config(root, s_tx_rules, &count);
+    esp_err_t err = parse_config(root, s_tx_rules, s_tx_refs,
+                                 &s_tx_ref_count, &count);
     if (err != ESP_OK)
     {
         xSemaphoreGive(s_lock);
@@ -764,10 +892,12 @@ static esp_err_t apply_config(cJSON *root)
 
     memcpy(s_rules, s_tx_rules, sizeof(s_rules));
     s_rule_count = count;
+    memcpy(s_refs, s_tx_refs, sizeof(s_refs));
+    s_ref_count = s_tx_ref_count;
     s_skip_minute = true;
     xSemaphoreGive(s_lock);
 
-    ESP_LOGI(TAG, "Loaded %d cron rule(s)", count);
+    ESP_LOGI(TAG, "Loaded %d cron rule(s), %u const ref(s)", count, s_ref_count);
     return ESP_OK;
 }
 
@@ -847,9 +977,10 @@ esp_err_t um_cron_reload(void)
     return load_rules_from_file();
 }
 
-static esp_err_t write_rules_json(const um_cron_rule_t *rules, uint8_t count)
+static esp_err_t write_rules_json(const um_cron_rule_t *rules, uint8_t count,
+                                  char (*refs)[UM_CONSTS_NAME_MAX])
 {
-    cJSON *root = build_rules_json(rules, count);
+    cJSON *root = build_rules_json(rules, count, refs);
     if (!root)
         return ESP_ERR_NO_MEM;
 
@@ -873,7 +1004,7 @@ esp_err_t um_cron_save(void)
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
         return ESP_ERR_TIMEOUT;
-    esp_err_t err = write_rules_json(s_rules, s_rule_count);
+    esp_err_t err = write_rules_json(s_rules, s_rule_count, s_refs);
     xSemaphoreGive(s_lock);
 
     return err;
@@ -888,20 +1019,23 @@ esp_err_t um_cron_set_config(cJSON *root)
         return ESP_ERR_TIMEOUT;
 
     uint8_t count = 0;
-    esp_err_t err = parse_config(root, s_tx_rules, &count);
+    esp_err_t err = parse_config(root, s_tx_rules, s_tx_refs,
+                                 &s_tx_ref_count, &count);
     if (err != ESP_OK)
     {
         xSemaphoreGive(s_lock);
         return err;
     }
 
-    err = write_rules_json(s_tx_rules, count);
+    err = write_rules_json(s_tx_rules, count, s_tx_refs);
     if (err == ESP_OK)
     {
         memcpy(s_rules, s_tx_rules, sizeof(s_rules));
         s_rule_count = count;
+        memcpy(s_refs, s_tx_refs, sizeof(s_refs));
+        s_ref_count = s_tx_ref_count;
         s_skip_minute = true;
-        ESP_LOGI(TAG, "Applied %d cron rule(s)", count);
+        ESP_LOGI(TAG, "Applied %d cron rule(s), %u const ref(s)", count, s_ref_count);
     }
 
     xSemaphoreGive(s_lock);
@@ -915,7 +1049,7 @@ char *um_cron_get_config_json(void)
 
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
         return NULL;
-    cJSON *root = build_rules_json(s_rules, s_rule_count);
+    cJSON *root = build_rules_json(s_rules, s_rule_count, s_refs);
     xSemaphoreGive(s_lock);
 
     if (!root)
@@ -923,6 +1057,36 @@ char *um_cron_get_config_json(void)
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     return json;
+}
+
+bool um_cron_has_const_ref(const char *name)
+{
+    if (!name || !name[0] || !s_lock)
+        return false;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+    {
+        ESP_LOGW(TAG, "has_const_ref: lock timeout, assuming reference exists");
+        return true;
+    }
+
+    bool found = false;
+    for (uint8_t i = 0; i < s_rule_count && !found; i++)
+    {
+        const um_cron_rule_t *rule = &s_rules[i];
+        for (uint8_t j = 0; j < rule->action_count; j++)
+        {
+            uint8_t cref = rule->actions[j].cref;
+            if (cref && cref <= s_ref_count &&
+                strcmp(s_refs[cref - 1], name) == 0)
+            {
+                found = true;
+                break;
+            }
+        }
+    }
+
+    xSemaphoreGive(s_lock);
+    return found;
 }
 
 #else
@@ -952,6 +1116,12 @@ esp_err_t um_cron_set_config(cJSON *root)
 char *um_cron_get_config_json(void)
 {
     return NULL;
+}
+
+bool um_cron_has_const_ref(const char *name)
+{
+    (void)name;
+    return false;
 }
 
 #endif

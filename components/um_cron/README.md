@@ -51,7 +51,19 @@
 | `out1`…`out8` | `true`/`false`/`"toggle"` | `um_dio_set_output()` / `um_dio_toggle_output()` |
 | `oc1`, `oc2` | `true`/`false`/`"toggle"` | `um_opencollectors_set()` / `um_opencollectors_toggle()` |
 | `opentherm.ch`, `opentherm.dhw` | `true`/`false`/`"toggle"` | `um_ot_set_ch_en()`, `um_ot_set_dhw_en()` |
-| `opentherm.ch_sp`, `opentherm.dhw_sp` | число `0..100`, °C | `um_ot_set_ch_setpoint()`, `um_ot_set_dhw_setpoint()` |
+| `opentherm.ch_sp`, `opentherm.dhw_sp` | число `0..100`, °C или имя константы `um_consts` | `um_ot_set_ch_setpoint()`, `um_ot_set_dhw_setpoint()` |
+
+Для `ch_sp`/`dhw_sp` строковое значение — имя локальной константы. Значение
+резолвится в момент срабатывания; если константы нет, действие пропускается с
+warning в лог (в 0 уставка не пишется).
+
+```json
+{
+  "name": "Ночь",
+  "cron": "0 22 * * *",
+  "actions": { "opentherm": { "ch_sp": "UM_TEMP_NIGHT" } }
+}
+```
 
 Ключи выключенных в прошивке capabilities пропускаются с предупреждением в лог.
 

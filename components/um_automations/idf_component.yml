@@ -28,6 +28,9 @@ dependencies:
   um_nvs:
     path: ../um_nvs
     version: "*"
+  um_consts:
+    path: ../um_consts
+    version: "*"
 
 description: UMNI automations component
 license: AGPL-3.0-only

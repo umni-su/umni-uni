@@ -43,7 +43,8 @@ extern "C"
         UMNI_EVENT_OPENCOLLECTOR_CHANGED,
         UM_EVENT_RF433_SCAN,
         UMNI_EVENT_PEER_SENSOR_CHANGED,  // значение датчика доверенного устройства
-        UMNI_EVENT_PEER_UNAVAILABLE      // задел под push/syslog (пока без подписчика)
+        UMNI_EVENT_PEER_UNAVAILABLE,     // задел под push/syslog (пока без подписчика)
+        UMNI_EVENT_CONST_CHANGED         // именованная константа изменена (локально)
 
     } umn_event_id_t;
 
@@ -76,6 +77,15 @@ extern "C"
         int err;
         int64_t age_ms;
     } um_event_peer_unavailable_payload_t;
+
+    /** Изменение локальной константы (um_consts). valid=false — удалена. */
+    typedef struct
+    {
+        char name[32];
+        uint8_t type; // 0 = number, 1 = bool
+        bool valid;
+        double value;
+    } um_event_const_payload_t;
 
     /**
      * @brief Event handler function type

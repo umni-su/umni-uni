@@ -246,6 +246,34 @@ static bool evaluate_condition(um_automation_op_t op, double sensor_value,
 /* Парсинг / сериализация                                              */
 /* ------------------------------------------------------------------ */
 
+static esp_err_t parse_rhs(cJSON *value, um_automation_term_t *out)
+{
+    if (!value)
+        return ESP_ERR_INVALID_ARG;
+
+    if (cJSON_IsNumber(value))
+    {
+        out->value = value->valuedouble;
+        out->value_const[0] = '\0';
+        return ESP_OK;
+    }
+
+    /* Строка в value — имя локальной константы. */
+    if (cJSON_IsString(value) && value->valuestring[0])
+    {
+        if (strlen(value->valuestring) >= sizeof(out->value_const))
+        {
+            ESP_LOGW(TAG, "Const name is too long: %s", value->valuestring);
+            return ESP_ERR_INVALID_ARG;
+        }
+        strlcpy(out->value_const, value->valuestring, sizeof(out->value_const));
+        out->value = 0.0;
+        return ESP_OK;
+    }
+
+    return ESP_ERR_INVALID_ARG;
+}
+
 static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
 {
     if (!cJSON_IsObject(json) || !out)
@@ -264,10 +292,33 @@ static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
             ESP_LOGW(TAG, "Peer %s is not paired yet", peer->valuestring);
     }
 
-    cJSON *cap = cJSON_GetObjectItem(json, "capability");
     cJSON *value = cJSON_GetObjectItem(json, "value");
+    cJSON *op = cJSON_GetObjectItem(json, "op");
+    out->op = cJSON_IsString(op) ? op_from_string(op->valuestring) : UM_AUTO_OP_EQUAL;
+
+    /* Условие по локальной константе: {"const":"UM_PUMP_STATE","op":"==","value":1} */
+    cJSON *src = cJSON_GetObjectItem(json, "const");
+    if (src)
+    {
+        if (!cJSON_IsString(src) || !src->valuestring[0] ||
+            strlen(src->valuestring) >= sizeof(out->subtype))
+        {
+            ESP_LOGW(TAG, "Invalid const condition name");
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (out->peer_idx != PEER_LOCAL)
+        {
+            ESP_LOGW(TAG, "Const condition cannot use peer");
+            return ESP_ERR_INVALID_ARG;
+        }
+        strlcpy(out->subtype, src->valuestring, sizeof(out->subtype));
+        out->flags |= UM_AUTO_TERM_SOURCE_CONST;
+        return parse_rhs(value, out);
+    }
+
+    cJSON *cap = cJSON_GetObjectItem(json, "capability");
     cJSON *subtype = cJSON_GetObjectItem(json, "subtype");
-    if (!cJSON_IsString(cap) || !cJSON_IsNumber(value))
+    if (!cJSON_IsString(cap))
         return ESP_ERR_INVALID_ARG;
 
     um_capability_t c = um_capabilities_get_by_name(cap->valuestring);
@@ -277,7 +328,10 @@ static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
         return ESP_ERR_INVALID_ARG;
     }
     out->cap = c;
-    out->value = value->valuedouble;
+
+    esp_err_t rhs_err = parse_rhs(value, out);
+    if (rhs_err != ESP_OK)
+        return rhs_err;
 
     /* Для OpenTherm subtype обязателен: без него события ch и dhw
      * перезаписывали бы один и тот же терм. */
@@ -291,9 +345,6 @@ static esp_err_t parse_term(cJSON *json, um_automation_term_t *out)
             return ESP_ERR_INVALID_ARG;
         }
     }
-
-    cJSON *op = cJSON_GetObjectItem(json, "op");
-    out->op = cJSON_IsString(op) ? op_from_string(op->valuestring) : UM_AUTO_OP_EQUAL;
 
     cJSON *hyst = cJSON_GetObjectItem(json, "hysteresis");
     if (cJSON_IsNumber(hyst))
@@ -488,14 +539,24 @@ static cJSON *condition_to_json(const um_automation_condition_t *c)
         cJSON *item = cJSON_CreateObject();
         if (!item)
             continue;
-        const char *pid = peer_id_by_idx(t->peer_idx);
-        if (pid[0])
-            cJSON_AddStringToObject(item, "peer", pid);
-        cJSON_AddStringToObject(item, "capability", safe_cap_name(t->cap));
-        if (t->subtype[0])
-            cJSON_AddStringToObject(item, "subtype", t->subtype);
+        if (t->flags & UM_AUTO_TERM_SOURCE_CONST)
+        {
+            cJSON_AddStringToObject(item, "const", t->subtype);
+        }
+        else
+        {
+            const char *pid = peer_id_by_idx(t->peer_idx);
+            if (pid[0])
+                cJSON_AddStringToObject(item, "peer", pid);
+            cJSON_AddStringToObject(item, "capability", safe_cap_name(t->cap));
+            if (t->subtype[0])
+                cJSON_AddStringToObject(item, "subtype", t->subtype);
+        }
         cJSON_AddStringToObject(item, "op", op_to_string(t->op));
-        cJSON_AddNumberToObject(item, "value", t->value);
+        if (t->value_const[0])
+            cJSON_AddStringToObject(item, "value", t->value_const);
+        else
+            cJSON_AddNumberToObject(item, "value", t->value);
         if (t->hysteresis > 0.0f)
             cJSON_AddNumberToObject(item, "hysteresis", t->hysteresis);
         /* Не выставляем поля, которых не было в исходном правиле. */
@@ -734,6 +795,8 @@ static bool term_value_in_range(const um_automation_term_t *term, float value)
 static bool term_is_stale(uint8_t rule_idx, uint8_t term_idx, int64_t now)
 {
     const um_automation_term_t *term = &s_rules[rule_idx].condition.terms[term_idx];
+    if (term->flags & UM_AUTO_TERM_SOURCE_CONST)
+        return false; // константа — не измерение, не устаревает
     if (!s_term_valid[rule_idx][term_idx])
         return false;
 
@@ -751,6 +814,24 @@ static bool term_is_stale(uint8_t rule_idx, uint8_t term_idx, int64_t now)
     return now - s_term_ts_ms[rule_idx][term_idx] > timeout;
 }
 
+static bool resolve_threshold(const um_automation_term_t *term, double *out)
+{
+    if (!term || !out)
+        return false;
+    if (term->value_const[0])
+    {
+        if (um_consts_get_value(term->value_const, out) != ESP_OK)
+        {
+            ESP_LOGW(TAG, "Const '%s' is not found, condition is invalid",
+                     term->value_const);
+            return false;
+        }
+        return true;
+    }
+    *out = term->value;
+    return true;
+}
+
 static void update_term_locked(uint8_t rule_idx, uint8_t term_idx, float value)
 {
     um_automation_term_t *term = &s_rules[rule_idx].condition.terms[term_idx];
@@ -765,12 +846,20 @@ static void update_term_locked(uint8_t rule_idx, uint8_t term_idx, float value)
         return;
     }
 
+    double threshold;
+    if (!resolve_threshold(term, &threshold))
+    {
+        s_term_valid[rule_idx][term_idx] = false;
+        s_term_state[rule_idx][term_idx] = false;
+        return;
+    }
+
     bool prev = s_term_state[rule_idx][term_idx];
     s_term_value[rule_idx][term_idx] = value;
     s_term_ts_ms[rule_idx][term_idx] = now_ms();
     s_term_valid[rule_idx][term_idx] = true;
     s_term_state[rule_idx][term_idx] =
-        evaluate_condition(term->op, value, term->value, term->hysteresis, prev);
+        evaluate_condition(term->op, value, threshold, term->hysteresis, prev);
 }
 
 static void recompute_rules_locked(void)
@@ -822,6 +911,115 @@ static void recompute_rules_locked(void)
                 ESP_LOGI(TAG, "Rule %u action not applied, retry on next event", s_rules[i].id);
         }
     }
+}
+
+/* Засевает термы, у которых источник — локальная константа. */
+static void seed_const_terms_locked(void)
+{
+    int64_t now = now_ms();
+
+    for (uint8_t i = 0; i < s_rule_count; i++)
+    {
+        const um_automation_condition_t *cond = &s_rules[i].condition;
+        for (int t = 0; t < cond->term_count; t++)
+        {
+            const um_automation_term_t *term = &cond->terms[t];
+            if (!(term->flags & UM_AUTO_TERM_SOURCE_CONST))
+                continue;
+
+            double value = 0.0;
+            double threshold = 0.0;
+            if (um_consts_get_value(term->subtype, &value) != ESP_OK ||
+                !resolve_threshold(term, &threshold))
+            {
+                s_term_valid[i][t] = false;
+                s_term_state[i][t] = false;
+                continue;
+            }
+
+            bool prev = s_term_state[i][t];
+            s_term_value[i][t] = (float)value;
+            s_term_ts_ms[i][t] = now;
+            s_term_valid[i][t] = true;
+            s_term_state[i][t] =
+                evaluate_condition(term->op, value, threshold, term->hysteresis, prev);
+        }
+    }
+}
+
+/* Реакция на изменение/удаление константы. */
+static void handle_const_changed_locked(const um_event_const_payload_t *p)
+{
+    if (!p || !p->name[0])
+        return;
+
+    bool changed = false;
+    int64_t now = now_ms();
+
+    for (uint8_t i = 0; i < s_rule_count; i++)
+    {
+        if (!s_rules[i].active)
+            continue;
+
+        um_automation_condition_t *cond = &s_rules[i].condition;
+        for (int t = 0; t < cond->term_count; t++)
+        {
+            um_automation_term_t *term = &cond->terms[t];
+            bool is_source = (term->flags & UM_AUTO_TERM_SOURCE_CONST) &&
+                             strcmp(term->subtype, p->name) == 0;
+            bool is_rhs = term->value_const[0] &&
+                          strcmp(term->value_const, p->name) == 0;
+            if (!is_source && !is_rhs)
+                continue;
+
+            if (!p->valid)
+            {
+                s_term_valid[i][t] = false;
+                s_term_state[i][t] = false;
+                changed = true;
+                continue;
+            }
+
+            double threshold = 0.0;
+            if (!resolve_threshold(term, &threshold))
+            {
+                s_term_valid[i][t] = false;
+                s_term_state[i][t] = false;
+                changed = true;
+                continue;
+            }
+
+            double sensor_value = 0.0;
+            bool have_value = false;
+            if (is_source)
+            {
+                sensor_value = p->value;
+                have_value = true;
+            }
+            else if (s_term_valid[i][t])
+            {
+                sensor_value = s_term_value[i][t];
+                have_value = true;
+            }
+
+            if (!have_value)
+                continue;
+
+            bool prev = s_term_state[i][t];
+            if (is_source)
+            {
+                s_term_value[i][t] = (float)p->value;
+                s_term_ts_ms[i][t] = now;
+                s_term_valid[i][t] = true;
+            }
+            s_term_state[i][t] =
+                evaluate_condition(term->op, sensor_value, threshold, term->hysteresis, prev);
+            changed = true;
+        }
+    }
+
+    if (changed)
+        recompute_rules_locked();
 }
 
 static bool update_terms_locked(uint8_t peer_idx, uint32_t cap,
@@ -983,6 +1181,10 @@ static void automations_event_handler(void *arg, esp_event_base_t base, int32_t 
                             payload->value);
         recompute_rules_locked();
     }
+    else if (id == UMNI_EVENT_CONST_CHANGED && data)
+    {
+        handle_const_changed_locked((const um_event_const_payload_t *)data);
+    }
 
     xSemaphoreGive(s_lock);
 }
@@ -1115,6 +1317,10 @@ esp_err_t um_automations_init(void)
     if (err != ESP_OK)
         ESP_LOGE(TAG, "Failed to subscribe to peer sensor events: %s", esp_err_to_name(err));
 
+    err = um_event_subscribe(UMNI_EVENT_CONST_CHANGED, automations_event_handler, NULL);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "Failed to subscribe to const changes: %s", esp_err_to_name(err));
+
     err = um_event_subscribe(UMNI_EVENT_ETH_CONNECTED, network_event_handler, NULL);
     if (err != ESP_OK)
         ESP_LOGW(TAG, "Failed to subscribe to ETH connected: %s", esp_err_to_name(err));
@@ -1146,7 +1352,61 @@ esp_err_t um_automations_init(void)
 esp_err_t um_automations_reload(void)
 {
     load_rules_from_file();
+    /* После перечитывания правила на константах должны примениться сразу. */
+    return um_automations_apply_initial();
+}
+
+esp_err_t um_automations_apply_initial(void)
+{
+    if (!s_lock)
+        return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
+    if (s_enabled)
+    {
+        seed_const_terms_locked();
+        recompute_rules_locked();
+    }
+
+    xSemaphoreGive(s_lock);
     return ESP_OK;
+}
+
+bool um_automations_has_const_ref(const char *name)
+{
+    if (!name || !name[0] || !s_lock)
+        return false;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+    {
+        /* Не даём удалить константу, если не смогли проверить правила. */
+        ESP_LOGW(TAG, "has_const_ref: lock timeout, assuming reference exists");
+        return true;
+    }
+
+    bool found = false;
+    for (uint8_t i = 0; i < s_rule_count && !found; i++)
+    {
+        const um_automation_condition_t *cond = &s_rules[i].condition;
+        for (int t = 0; t < cond->term_count; t++)
+        {
+            const um_automation_term_t *term = &cond->terms[t];
+            if ((term->flags & UM_AUTO_TERM_SOURCE_CONST) &&
+                strcmp(term->subtype, name) == 0)
+            {
+                found = true;
+                break;
+            }
+            if (term->value_const[0] && strcmp(term->value_const, name) == 0)
+            {
+                found = true;
+                break;
+            }
+        }
+    }
+
+    xSemaphoreGive(s_lock);
+    return found;
 }
 
 static esp_err_t write_rules_json(const um_automation_rule_t *rules, uint8_t count)
@@ -1217,6 +1477,9 @@ esp_err_t um_automations_add_rule(cJSON *rule_json)
         memcpy(s_rules, next, sizeof(s_rules));
         s_rule_count = count;
         clear_rule_state(count - 1);
+        /* Новое правило на константах должно примениться без событий датчиков. */
+        seed_const_terms_locked();
+        recompute_rules_locked();
     }
 
     xSemaphoreGive(s_lock);
@@ -1258,6 +1521,8 @@ esp_err_t um_automations_remove_rule(uint32_t id)
         memcpy(s_rules, next, sizeof(s_rules));
         s_rule_count = count;
         clear_all_state();
+        seed_const_terms_locked();
+        recompute_rules_locked();
         ESP_LOGI(TAG, "Rule %u removed", id);
     }
 
@@ -1310,6 +1575,8 @@ esp_err_t um_automations_update_rule(uint32_t id, cJSON *rule_json)
     {
         memcpy(s_rules, next, sizeof(s_rules));
         clear_rule_state((uint8_t)target);
+        seed_const_terms_locked();
+        recompute_rules_locked();
     }
 
     xSemaphoreGive(s_lock);
@@ -1348,6 +1615,8 @@ esp_err_t um_automations_set_rule_active(uint32_t id, bool active)
         memcpy(s_rules, next, sizeof(s_rules));
         /* При смене активности старое состояние условия больше недействительно */
         clear_rule_state((uint8_t)target);
+        seed_const_terms_locked();
+        recompute_rules_locked();
         ESP_LOGI(TAG, "Rule %u %s", id, active ? "activated" : "deactivated");
     }
 

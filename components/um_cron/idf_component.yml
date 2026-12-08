@@ -22,6 +22,9 @@ dependencies:
   um_opencollectors:
     path: ../um_opencollectors
     version: "*"
+  um_consts:
+    path: ../um_consts
+    version: "*"
 
 description: UMNI lightweight cron scheduler component
 license: AGPL-3.0-only

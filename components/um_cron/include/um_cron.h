@@ -50,6 +50,11 @@ extern "C"
      */
     char *um_cron_get_config_json(void);
 
+    /**
+     * @brief Ссылается ли расписание на константу (для защиты удаления).
+     */
+    bool um_cron_has_const_ref(const char *name);
+
 #ifdef __cplusplus
 }
 #endif

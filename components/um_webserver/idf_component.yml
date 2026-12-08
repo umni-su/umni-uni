@@ -60,6 +60,9 @@ dependencies:
   um_wifi:
     path: ../um_wifi
     version: "*"
+  um_consts:
+    path: ../um_consts
+    version: "*"
 description: UMNI webserver component
 license: AGPL-3.0-only
 version: 1.0.0

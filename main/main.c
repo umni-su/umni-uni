@@ -26,6 +26,7 @@ static heap_trace_record_t s_trace_records[NUM_RECORDS];
 #endif
 #include "um_network.h"
 #include "um_automations.h"
+#include "um_consts.h"
 
 #if UM_FEATURE_ENABLED(CRON)
 #include "um_cron.h"
@@ -608,6 +609,8 @@ void app_main(void)
     um_events_init();
     um_nvs_init();
     um_storage_init("/spiffs", NULL, 5, true);
+    /* Константы нужны правилам автоматизаций уже при их загрузке. */
+    um_consts_init();
 #if UM_FEATURE_ENABLED(LOG)
     um_log_init();
     ESP_LOGI("boot", "UMNI %s, reset reason: %d",
@@ -752,6 +755,10 @@ void app_main(void)
 
     /* Датчики стартуют после OpenTherm: первое событие onewire должно
      * вычисляться против уже восстановленного из NVS ch_en. */
+    /* Правила, построенные только на константах, не имеют событий датчиков:
+     * применяем их после инициализации всех исполнительных устройств. */
+    um_automations_apply_initial();
+
     xTaskCreatePinnedToCore(um_main_device_handler, "um_main_device_handler", 4096, NULL, 3, &um_sensors_task_handle, 1);
 
 #if UM_FEATURE_ENABLED(CRON)
