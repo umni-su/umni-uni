@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #include "esp_log.h"
 #include "esp_event.h"
 #include "freertos/FreeRTOS.h"

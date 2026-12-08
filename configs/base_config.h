@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // base_config.h
 // Базовый конфигурационный файл для проекта UMNI
 // Все настройки имеют значения по умолчанию, которые могут быть переопределены

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
+// SPDX-License-Identifier: AGPL-3.0-only
+
 /**
  * @file um_events.h
  * @brief Simple event bus for ESP-IDF applications

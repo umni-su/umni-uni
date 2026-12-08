@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #include "um_adc.h"
 #include "um_adc_config.h"
 #include "esp_log.h"

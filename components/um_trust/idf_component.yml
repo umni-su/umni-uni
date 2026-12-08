@@ -19,5 +19,5 @@ dependencies:
     path: ../um_helpers
     version: "*"
 description: UMNI trust component
-license: MIT
+license: AGPL-3.0-only
 version: 1.0.0

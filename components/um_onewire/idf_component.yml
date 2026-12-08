@@ -18,5 +18,5 @@ dependencies:
     version: "*"
     require: public
 description: UMNI onewire component
-license: MIT
+license: AGPL-3.0-only
 version: 1.0.0

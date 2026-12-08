@@ -1,0 +1,35 @@
+version = 1
+
+SPDX-PackageName = "umni-uni"
+SPDX-PackageSupplier = "Mikhail Sazanov <m@sazanof.ru>"
+SPDX-PackageDownloadLocation = "https://github.com/umni-su/umni-uni"
+
+# Файлы без SPDX-заголовка в первой строке: документация, манифесты, конфиги,
+# образы прошивок. Исходники (*.c, *.h, *.py) размечены заголовками в самих
+# файлах и здесь не перечислены намеренно — кроме двух файлов ниже.
+[[annotations]]
+path = [
+    "**/*.md",
+    "**/CMakeLists.txt",
+    "**/CmakeLists.txt",
+    "**/idf_component.yml",
+    "**/Kconfig*",
+    "configs/*",
+    "dependencies.lock",
+    "sdkconfig.defaults*",
+    "partitions*.csv",
+    "releases/*.bin",
+    ".gitignore",
+    ".clangd",
+    ".devcontainer/*",
+    ".vscode/*",
+    # Исключения: в этих файлах SPDX-заголовок есть, но детектор кодировки
+    # `reuse` считает их бинарными из-за большого объёма кириллицы в
+    # комментариях и не читает содержимое. Аннотация дублирует то же самое.
+    "NOTICE",
+    "components/um_log/um_log.c",
+    "components/um_log/include/um_log.h",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Mikhail Sazanov <m@sazanof.ru>"
+SPDX-License-Identifier = "AGPL-3.0-only"

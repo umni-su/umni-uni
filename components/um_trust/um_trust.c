@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
+// SPDX-License-Identifier: AGPL-3.0-only
+
 // mbedTLS 4 (IDF v6.0) hides the legacy MD/HMAC and constant-time helpers
 // behind MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS. IDF itself uses this trick in
 // its port wrappers (port/include/mbedtls/bignum.h, ecp.h), so we mirror it.

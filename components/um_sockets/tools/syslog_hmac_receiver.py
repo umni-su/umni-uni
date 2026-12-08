@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Minimal UMNI syslog HMAC receiver/verifier.
 
 Usage:

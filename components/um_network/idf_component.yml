@@ -13,5 +13,5 @@ dependencies:
     path: "../um_dio"
     version: "*"
 description: UMNI network component
-license: MIT
+license: AGPL-3.0-only
 version: 1.0.0

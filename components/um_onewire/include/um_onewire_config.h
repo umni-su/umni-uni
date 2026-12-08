@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #ifndef UM_ONEWIRE_CONFIG_H
 #define UM_ONEWIRE_CONFIG_H
 

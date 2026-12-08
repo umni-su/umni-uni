@@ -17,5 +17,5 @@ dependencies:
     version: "*"
 
 description: UMNI opentherm component
-license: MIT
+license: AGPL-3.0-only
 version: 1.0.0

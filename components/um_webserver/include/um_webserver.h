@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #pragma once
 #include <fcntl.h>  // для open() и O_RDONLY
 #include <unistd.h> // для read(), close()

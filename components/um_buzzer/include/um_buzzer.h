@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
+// SPDX-License-Identifier: AGPL-3.0-only
+
 /**
  * @file um_buzzer.h
  * @brief Simple buzzer control for ESP-IDF
