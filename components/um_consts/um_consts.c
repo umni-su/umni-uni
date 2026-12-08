@@ -1,9 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
-// SPDX-License-Identifier: AGPL-3.0-only
-
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
