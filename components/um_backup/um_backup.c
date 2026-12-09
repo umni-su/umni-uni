@@ -73,6 +73,37 @@ static bool name_is_valid(const char *name)
     return true;
 }
 
+static bool name_has_suffix(const char *name, const char *suffix)
+{
+    size_t len = strlen(name);
+    size_t suf = strlen(suffix);
+    return (len > suf) && (strcmp(name + len - suf, suffix) == 0);
+}
+
+static bool query_flag(httpd_req_t *req, const char *key)
+{
+    size_t query_len = httpd_req_get_url_query_len(req);
+    if (query_len == 0)
+        return false;
+
+    char *query = malloc(query_len + 1);
+    if (query == NULL)
+        return false;
+
+    bool found = false;
+    if (httpd_req_get_url_query_str(req, query, query_len + 1) == ESP_OK)
+    {
+        char value[8] = {0};
+        if (httpd_query_key_value(query, key, value, sizeof(value)) == ESP_OK)
+        {
+            found = (strcmp(value, "1") == 0 || strcasecmp(value, "true") == 0);
+        }
+    }
+
+    free(query);
+    return found;
+}
+
 static esp_err_t build_path(const char *name, char *out, size_t out_size)
 {
     int n = snprintf(out, out_size, "%s/%s", um_storage_get_base_path(), name);
@@ -205,10 +236,17 @@ static esp_err_t um_backup_list_handler(httpd_req_t *req)
     }
 
     size_t count = 0;
+    bool include_side = query_flag(req, "all");
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL)
     {
         if (!name_is_valid(entry->d_name))
+            continue;
+
+        /* .bak/.new — служебные копии storage; по умолчанию не показываем. */
+        if (!include_side &&
+            (name_has_suffix(entry->d_name, ".bak") ||
+             name_has_suffix(entry->d_name, ".new")))
             continue;
 
         char path[UM_BACKUP_PATH_MAX];
@@ -361,8 +399,16 @@ static esp_err_t um_backup_file_put_handler(httpd_req_t *req)
         return send_error(req, 400, "Invalid file name");
 
     char tmp_path[UM_BACKUP_PATH_MAX];
+    char new_path[UM_BACKUP_PATH_MAX];
+    char bak_path[UM_BACKUP_PATH_MAX];
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
     if (n <= 0 || (size_t)n >= sizeof(tmp_path))
+        return send_error(req, 400, "Invalid file name");
+    n = snprintf(new_path, sizeof(new_path), "%s.new", path);
+    if (n <= 0 || (size_t)n >= sizeof(new_path))
+        return send_error(req, 400, "Invalid file name");
+    n = snprintf(bak_path, sizeof(bak_path), "%s.bak", path);
+    if (n <= 0 || (size_t)n >= sizeof(bak_path))
         return send_error(req, 400, "Invalid file name");
 
     ESP_LOGI(TAG, "PUT file %s (%u bytes)", name, (unsigned)req->content_len);
@@ -424,21 +470,50 @@ static esp_err_t um_backup_file_put_handler(httpd_req_t *req)
         return send_error(req, 500, "Failed to write file");
     }
 
-    /* SPIFFS не умеет rename поверх существующего файла, LittleFS — умеет.
-     * Пробуем атомарный путь, при конфликте имени удаляем цель. */
-    if (rename(tmp_path, path) != 0)
+    /* Тот же протокол, что у um_storage: .tmp -> .new (fsync-маркер) ->
+     * .bak/основной. um_storage_lock() не даёт пересечься с записью конфигов. */
+    um_storage_lock();
+
+    unlink(new_path);
+    if (rename(tmp_path, new_path) != 0)
     {
-        unlink(path);
-        if (rename(tmp_path, path) != 0)
+        um_storage_unlock();
+        ESP_LOGE(TAG, "put %s: rename %s -> %s failed (errno=%d)",
+                 name, tmp_path, new_path, errno);
+        unlink(tmp_path);
+        xSemaphoreGive(s_lock);
+        return send_error(req, 500, "Failed to replace file");
+    }
+
+    struct stat st;
+    bool main_exists = (stat(path, &st) == 0);
+    if (main_exists)
+    {
+        unlink(bak_path);
+        if (rename(path, bak_path) != 0)
         {
-            ESP_LOGE(TAG, "put %s: rename(%s) failed (errno=%d)",
-                     name, tmp_path, errno);
-            unlink(tmp_path);
+            um_storage_unlock();
+            ESP_LOGE(TAG, "put %s: rename %s -> %s failed (errno=%d)",
+                     name, path, bak_path, errno);
+            unlink(new_path);
             xSemaphoreGive(s_lock);
             return send_error(req, 500, "Failed to replace file");
         }
     }
 
+    if (rename(new_path, path) != 0)
+    {
+        if (main_exists)
+            rename(bak_path, path);
+        um_storage_unlock();
+        ESP_LOGE(TAG, "put %s: rename %s -> %s failed (errno=%d)",
+                 name, new_path, path, errno);
+        unlink(new_path);
+        xSemaphoreGive(s_lock);
+        return send_error(req, 500, "Failed to replace file");
+    }
+
+    um_storage_unlock();
     xSemaphoreGive(s_lock);
 
     ESP_LOGI(TAG, "put %s: %u bytes", name, (unsigned)written);

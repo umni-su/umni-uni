@@ -44,6 +44,53 @@ menu "UMNI Configuration"
                 Noisy tags are dropped before the record reaches the ring.
                 Leave empty to collect everything.
 
+        config UM_CFG_LOG_TAG_LEVELS
+            string "Per-tag journal levels (tag:level ...)"
+            default "SPIFFS:1 httpd:1 rest:1 esp_wifi:2 esp_netif:2 esp_event:2"
+            depends on UM_FEATURE_LOG
+            help
+                Space-separated overrides, for example "storage:2 esp_*:1".
+                A trailing '*' matches a tag prefix. Level is the maximum
+                stored level for that tag: 1=E, 2=W, 3=I, 4=D, 0=drop.
+                The global UM_CFG_LOG_MIN_LEVEL still applies as the base.
+
+        config UM_CFG_LOG_DEDUP_MS
+            int "Duplicate suppression window (ms)"
+            default 30000
+            range 0 300000
+            depends on UM_FEATURE_LOG
+            help
+                Identical consecutive records are collapsed into
+                "! (repeated N times)" within this window.
+
+        config UM_CFG_LOG_URGENT_COOLDOWN_MS
+            int "Minimum interval between urgent flushes (ms)"
+            default 15000
+            range 0 300000
+            depends on UM_FEATURE_LOG
+            help
+                Errors trigger an immediate disk flush, but not more often
+                than this interval. Warnings wait for the periodic flush.
+
+        config UM_CFG_LOG_BUDGET_LINES
+            int "Max lines written per flush (0 = unlimited)"
+            default 30
+            range 0 256
+            depends on UM_FEATURE_LOG
+            help
+                Rate limit for the disk writer. Excess records are dropped
+                with a single "journal rate limit" record.
+
+        config UM_CFG_LOG_MIN_HEAP
+            int "Minimum free heap to write journal (bytes)"
+            default 12288
+            range 0 65536
+            depends on UM_FEATURE_LOG
+            help
+                Skip disk flush while free heap is below this threshold.
+                Prevents SPIFFS/VFS allocations from failing under Wi-Fi
+                memory pressure. RAM ring keeps working.
+
         config UM_CFG_LOG_LINE_MAX
             int "Maximum stored line length"
             default 96
@@ -58,13 +105,13 @@ menu "UMNI Configuration"
 
         config UM_CFG_LOG_FILE_LIMIT
             int "Bytes per rotation file"
-            default 8192
+            default 4096
             range 2048 16384
             depends on UM_FEATURE_LOG
 
         config UM_CFG_LOG_FLUSH_MS
             int "Writer flush period (ms)"
-            default 30000
+            default 60000
             range 100 60000
             depends on UM_FEATURE_LOG
 
@@ -73,6 +120,22 @@ menu "UMNI Configuration"
             default 4096
             range 4096 8192
             depends on UM_FEATURE_LOG
+    endmenu
+
+    # ============================================
+    # Storage
+    # ============================================
+    menu "Storage (SPIFFS)"
+        config UM_CFG_FS_AUTO_FORMAT_AFTER
+            int "Auto-format after N failed mounts"
+            default 2
+            range 1 10
+            help
+                If the storage partition cannot be mounted, the device starts
+                in degraded mode (defaults in RAM, webserver and backup API
+                still work) and increments an NVS counter. When the counter
+                reaches this value, the partition is formatted automatically
+                so the device can operate again. 1 = format immediately.
     endmenu
 
     # ============================================

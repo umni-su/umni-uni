@@ -9,16 +9,18 @@ SD-карты нет, поэтому используется кольцевой
    Оригинальный `vprintf` вызывается дальше — UART-лог остаётся прежним.
 2. Каждая строка `ESP_LOGx` попадает в кольцо в ОЗУ (`UM_CFG_LOG_RAM_SLOTS`,
    по умолчанию 64 записи по `UM_CFG_LOG_LINE_MAX` = 96 байт).
-3. Задача writer (приоритет 1) раз в `UM_CFG_LOG_FLUSH_MS` дописывает новые
-   записи в `/spiffs/umlog.0`. Ошибки и предупреждения инициируют запись сразу.
-4. При достижении `UM_CFG_LOG_FILE_LIMIT` (по умолчанию 8 КБ) активный файл
-   переименовывается в `/spiffs/umlog.1`, а старый `umlog.1` удаляется.
-   Всего в SPIFFS лежит не более ~16 КБ журнала.
+3. Задача writer (приоритет 1) раз в `UM_CFG_LOG_FLUSH_MS` (по умолчанию
+   60 с) дописывает новые записи в `/spiffs/umlog.0`. Срочный flush — только
+   для `E`, не чаще `UM_CFG_LOG_URGENT_COOLDOWN_MS` (15 с); `W` ждёт
+   периодического сброса.
+4. При достижении `UM_CFG_LOG_FILE_LIMIT` (по умолчанию 4 КБ) активный файл
+   переименовывается в `/spiffs/umlog.1`, старый `umlog.1` удаляется.
+   Всего в SPIFFS лежит не более ~8 КБ журнала.
 
 Формат строки в файле — тот же, что в UART:
 
 ```
-I (123) boot: Event log ready: 64 slots, 8192 B/file, min level 3
+I (123) boot: Event log ready: 64 slots, 4096 B/file, min level 3
 E (1240) wifi: STA disconnected
 ```
 
@@ -27,12 +29,29 @@ E (1240) wifi: STA disconnected
 
 ## Что не попадает в журнал
 
-- теги из `UM_CFG_LOG_IGNORE_TAGS` (по умолчанию `um_webserver`, `httpd`, `rest`
-  и `STACK`) — spam вебсервера и мониторинга стека;
+- теги из `UM_CFG_LOG_IGNORE_TAGS` (по умолчанию `um_webserver`, `httpd`,
+  `rest` и `STACK`) — spam вебсервера и мониторинга стека;
 - уровни ниже `UM_CFG_LOG_MIN_LEVEL` (по умолчанию INFO, то есть D/V отсекаются);
+- теги/уровни из `UM_CFG_LOG_TAG_LEVELS` — точечные оверрайды, например
+  `"SPIFFS:1 httpd:1 esp_wifi:2"`; суффикс `*` матчит префикс тега.
+  Уровень — максимум, который ещё пишется: 1=E, 2=W, 3=I, 4=D, 0=drop;
 - `ESP_ERROR_CHECK`, `assert()`, panic, TWDT — они пишут в UART через
   `esp_rom_printf`, мимо перехватчика. Для диагностики используйте boot-запись
   с `esp_reset_reason()` и раздел `coredump`.
+
+## Троттлинг и защита ФС
+
+- **Дедупликация** одинаковых подряд идущих строк в окне
+  `UM_CFG_LOG_DEDUP_MS` (30 с) — в журнал попадает `! (repeated N times)`.
+- **Бюджет** `UM_CFG_LOG_BUDGET_LINES` (30 строк на flush): лишнее
+  сворачивается в `! N messages dropped (journal rate limit)`.
+- **Backoff** при ошибках записи: 5 с → 10 с → … → 5 мин. Ошибки считаются в
+  `write_errors`, каждая не логируется (иначе рекурсия).
+- **Heap guard** `UM_CFG_LOG_MIN_HEAP` (12 КБ): при нехватке памяти запись на
+  диск пропускается, кольцо продолжает работать в RAM.
+- Запись на диск сериализуется с `um_storage` через `um_storage_lock()` —
+  журнал не пересекается с переименованиями конфигов.
+- Если ФС не смонтирована (degraded mode), журнал остаётся в RAM.
 
 ## REST
 
@@ -49,6 +68,7 @@ DELETE /api/log
   "total": 137,
   "dropped": 0,
   "write_errors": 0,
+  "flushes": 12,
   "lines": [
     {
       "level": "E",
@@ -77,7 +97,7 @@ DELETE /api/log
 ## Инициализация
 
 ```c
-um_storage_init("/spiffs", NULL, 5, true);
+um_storage_init("/spiffs", NULL, 8, false);
 um_log_init();
 ESP_LOGI("boot", "Firmware %s, reset=%d", CONFIG_UMNI_FW_VERSION, esp_reset_reason());
 ```

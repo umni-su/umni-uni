@@ -600,6 +600,9 @@ void shutdown_handler()
 #if UM_FEATURE_ENABLED(LOG)
     um_log_flush_sync();
 #endif
+    /* Аккуратно размонтируем ФС: esp_restart() не должен оставить
+     * недописанный индекс SPIFFS (reset_reason=3 после reboot). */
+    um_storage_deinit(NULL);
 }
 
 void app_main(void)
@@ -623,7 +626,38 @@ void app_main(void)
     um_capabilities_init();
     um_events_init();
     um_nvs_init();
-    um_storage_init("/spiffs", NULL, 8, true);
+
+    /* Политика хранения: mount без автоформата, деградация с дефолтами,
+     * автоформат только после CONFIG_UM_CFG_FS_AUTO_FORMAT_AFTER неудач. */
+    esp_err_t storage_err = um_storage_init("/spiffs", NULL, 8, false);
+    if (storage_err != ESP_OK)
+    {
+        int8_t fs_fails = 0;
+        if (um_nvs_read_i8("fsfail", &fs_fails) != ESP_OK || fs_fails < 0)
+            fs_fails = 0;
+        if (fs_fails < 127)
+            fs_fails++;
+        um_nvs_write_i8("fsfail", fs_fails);
+
+        ESP_LOGE(TAG, "Storage unavailable (%s): degraded mode, fail #%d",
+                 esp_err_to_name(storage_err), (int)fs_fails);
+
+        if (fs_fails >= CONFIG_UM_CFG_FS_AUTO_FORMAT_AFTER)
+        {
+            ESP_LOGW(TAG, "Auto-format storage after %d failed mounts",
+                     (int)fs_fails);
+            esp_err_t fmt_err = um_storage_format(NULL);
+            if (fmt_err == ESP_OK && !um_storage_is_mounted())
+                fmt_err = um_storage_init("/spiffs", NULL, 8, false);
+            if (fmt_err == ESP_OK)
+                um_nvs_write_i8("fsfail", 0);
+        }
+    }
+    else
+    {
+        um_nvs_write_i8("fsfail", 0);
+    }
+
     /* Константы нужны правилам автоматизаций уже при их загрузке. */
     um_consts_init();
 #if UM_FEATURE_ENABLED(LOG)

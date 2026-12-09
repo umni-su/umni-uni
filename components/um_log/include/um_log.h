@@ -97,6 +97,11 @@ void um_log_flush_sync(void);
  */
 void um_log_stats(uint32_t *total, uint32_t *dropped, uint32_t *write_errors);
 
+/**
+ * @brief Количество успешных сбросов журнала на диск с момента старта
+ */
+uint32_t um_log_get_flushes(void);
+
 #ifdef __cplusplus
 }
 #endif

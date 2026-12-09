@@ -3,6 +3,10 @@ dependencies:
     version: '>=6.0'
   espressif/cjson:
     version: "*"
+  um_storage:
+    path: ../um_storage
+    version: "*"
+    require: private
 description: UMNI bounded event journal (RAM ring + SPIFFS rotation)
 license: AGPL-3.0-only
 version: 1.0.0

@@ -109,6 +109,24 @@ esp_err_t um_storage_get_info(const char* partition_label, size_t* total, size_t
 const char* um_storage_get_base_path(void);
 
 /**
+ * @brief Смонтирована ли файловая система
+ *
+ * В degraded mode (mount не удался) возвращает false; чтение/запись
+ * конфигов при этом возвращают ошибку, а устройство работает на дефолтах.
+ */
+bool um_storage_is_mounted(void);
+
+/**
+ * @brief Захватить/отпустить глобальный мьютекс storage.
+ *
+ * Нужен внешним писателям (например, um_log), которые пишут файлы напрямую,
+ * чтобы не пересекаться с переименованиями конфигов. Не вызывать вокруг
+ * um_storage_write_* — они берут тот же мьютекс сами.
+ */
+void um_storage_lock(void);
+void um_storage_unlock(void);
+
+/**
  * @brief List all files in directory
  * 
  * @param path Directory path

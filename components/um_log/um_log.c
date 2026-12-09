@@ -27,17 +27,23 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "cJSON.h"
 
+#include "um_storage.h"
 #include "um_log.h"
 
 #if UM_FEATURE_ENABLED(LOG)
 
-#define UM_LOG_URGENT_COOLDOWN_US (2000000ULL) /* не чаще 1 срочного сброса в 2 секунды */
-#define UM_LOG_DEDUP_WINDOW_US (10000000ULL)   /* 10 секунд окно склейки дублей */
+#define UM_LOG_URGENT_COOLDOWN_US ((uint64_t)CONFIG_UM_CFG_LOG_URGENT_COOLDOWN_MS * 1000ULL)
+#define UM_LOG_DEDUP_WINDOW_US ((uint64_t)CONFIG_UM_CFG_LOG_DEDUP_MS * 1000ULL)
 #define UM_LOG_PATH_OLD "/spiffs/umlog.1"      /* предыдущая генерация */
 #define UM_LOG_PATH_NEW "/spiffs/umlog.0"      /* активный файл */
+#define UM_LOG_TAG_LEVELS_MAX 8
+#define UM_LOG_TAG_NAME_MAX 24
+#define UM_LOG_BACKOFF_MIN_US (5ULL * 1000ULL * 1000ULL)
+#define UM_LOG_BACKOFF_MAX_US (300ULL * 1000ULL * 1000ULL)
 
 typedef struct
 {
@@ -56,6 +62,13 @@ typedef struct
     const char *msg;
 } um_log_parsed_t;
 
+typedef struct
+{
+    char tag[UM_LOG_TAG_NAME_MAX];
+    uint8_t level;
+    bool prefix;
+} um_log_tag_level_t;
+
 static um_log_rec_t s_ring[UM_LOG_SLOTS];
 static portMUX_TYPE s_ring_lock = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_asm_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -64,6 +77,15 @@ static uint32_t s_seq = 0;         /* номер последней принят
 static uint32_t s_flushed_seq = 0; /* номер последней записи в файле (только writer) */
 static uint32_t s_dropped = 0;
 static uint32_t s_write_errors = 0;
+static uint32_t s_flush_count = 0;
+
+/* Backoff записи (трогает только writer / flush_sync под s_file_mutex) */
+static uint64_t s_backoff_until_us = 0;
+static uint32_t s_backoff_us = 0;
+
+/* Разобранные оверрайды уровней по тегам (только чтение после init) */
+static um_log_tag_level_t s_tag_levels[UM_LOG_TAG_LEVELS_MAX];
+static size_t s_tag_level_count = 0;
 
 /* Состояние дедупликации и троттлинга (защищено s_ring_lock) */
 static char s_last_level = 0;
@@ -194,7 +216,105 @@ static bool um_log_tag_ignored(const char *tag, size_t tag_len)
     return false;
 }
 
-/* ---------- работа с кольцом в ОЗУ ---------- */
+/* Разбирает CONFIG_UM_CFG_LOG_TAG_LEVELS в s_tag_levels. Вызывается из init
+ * до установки хука ESP_LOG, дальше массив только читается. */
+static void um_log_parse_tag_levels(void)
+{
+    s_tag_level_count = 0;
+
+    const char *p = CONFIG_UM_CFG_LOG_TAG_LEVELS;
+    if (p == NULL)
+    {
+        return;
+    }
+
+    while (*p != '\0' && s_tag_level_count < UM_LOG_TAG_LEVELS_MAX)
+    {
+        while (*p == ' ')
+        {
+            p++;
+        }
+        if (*p == '\0')
+        {
+            break;
+        }
+
+        const char *start = p;
+        while (*p != '\0' && *p != ' ' && *p != ':')
+        {
+            p++;
+        }
+        size_t len = (size_t)(p - start);
+
+        if (*p != ':')
+        {
+            while (*p != '\0' && *p != ' ')
+            {
+                p++;
+            }
+            continue;
+        }
+        p++; /* ':' */
+
+        int level = -1;
+        while (*p >= '0' && *p <= '9')
+        {
+            if (level < 0)
+            {
+                level = 0;
+            }
+            level = level * 10 + (*p - '0');
+            p++;
+        }
+
+        bool prefix = false;
+        if (len > 0 && start[len - 1] == '*')
+        {
+            prefix = true;
+            len--;
+        }
+
+        if (level >= 0 && level <= 4 && len > 0 && len < UM_LOG_TAG_NAME_MAX)
+        {
+            um_log_tag_level_t *entry = &s_tag_levels[s_tag_level_count++];
+            memcpy(entry->tag, start, len);
+            entry->tag[len] = '\0';
+            entry->level = (uint8_t)level;
+            entry->prefix = prefix;
+        }
+
+        while (*p != '\0' && *p != ' ')
+        {
+            p++;
+        }
+    }
+}
+
+/* Максимальный уровень, который ещё пишется в журнал для данного тега. */
+static uint8_t um_log_tag_max_level(const char *tag, size_t tag_len)
+{
+    uint8_t level = (uint8_t)CONFIG_UM_CFG_LOG_MIN_LEVEL;
+
+    for (size_t i = 0; i < s_tag_level_count; i++)
+    {
+        const um_log_tag_level_t *entry = &s_tag_levels[i];
+        size_t entry_len = strlen(entry->tag);
+
+        if (entry->prefix)
+        {
+            if (tag_len >= entry_len && strncmp(tag, entry->tag, entry_len) == 0)
+            {
+                level = entry->level;
+            }
+        }
+        else if (tag_len == entry_len && strncmp(tag, entry->tag, entry_len) == 0)
+        {
+            level = entry->level;
+        }
+    }
+
+    return level;
+}
 
 /* Добавляет готовую строку в кольцо (вызывать строго под s_ring_lock) */
 static void um_log_ring_append_locked(const char *str, size_t len)
@@ -254,6 +374,10 @@ static void um_log_push_line(const char *line, size_t len, bool notify)
     {
         return;
     }
+    if (parsed.level_num > um_log_tag_max_level(parsed.tag, parsed.tag_len))
+    {
+        return;
+    }
 
     uint64_t now_us = (uint64_t)esp_timer_get_time();
     bool do_notify = false;
@@ -291,8 +415,9 @@ static void um_log_push_line(const char *line, size_t len, bool notify)
     /* Пишем само сообщение в кольцо */
     um_log_ring_append_locked(line, len);
 
-    /* Срочный сброс для W/E с ограничением частоты */
-    if (notify && parsed.level_num <= ESP_LOG_WARN && s_writer_task != NULL)
+    /* Срочный сброс только для E с ограничением частоты. W ждёт
+     * периодического flush, чтобы не устраивать записи на каждый warning. */
+    if (notify && parsed.level_num <= ESP_LOG_ERROR && s_writer_task != NULL)
     {
         if (s_last_urgent_us == 0 || (now_us - s_last_urgent_us) >= UM_LOG_URGENT_COOLDOWN_US)
         {
@@ -409,22 +534,50 @@ static int um_log_vprintf(const char *fmt, va_list args)
     return prev(fmt, args);
 }
 /* ---------- работа с файлами ---------- */
+static void um_log_mark_write_error(void)
+{
+    portENTER_CRITICAL(&s_ring_lock);
+    s_write_errors++;
+    portEXIT_CRITICAL(&s_ring_lock);
+
+    uint64_t now = (uint64_t)esp_timer_get_time();
+    if (s_backoff_us == 0)
+    {
+        s_backoff_us = (uint32_t)UM_LOG_BACKOFF_MIN_US;
+    }
+    else if (s_backoff_us < UM_LOG_BACKOFF_MAX_US)
+    {
+        uint32_t next = s_backoff_us * 2;
+        s_backoff_us = next > UM_LOG_BACKOFF_MAX_US
+                           ? (uint32_t)UM_LOG_BACKOFF_MAX_US
+                           : next;
+    }
+    s_backoff_until_us = now + s_backoff_us;
+}
+
+static void um_log_mark_write_ok(void)
+{
+    s_backoff_us = 0;
+    s_backoff_until_us = 0;
+}
+
 static void um_log_rotate(void)
 {
     unlink(UM_LOG_PATH_OLD);
     if (rename(UM_LOG_PATH_NEW, UM_LOG_PATH_OLD) != 0)
     {
-        portENTER_CRITICAL(&s_ring_lock);
-        s_write_errors++;
-        portEXIT_CRITICAL(&s_ring_lock);
+        um_log_mark_write_error();
         unlink(UM_LOG_PATH_NEW);
     }
 }
+
 /**
-• Записывает всё, что ещё не в файле. Вызывается только под s_file_mutex.
-• Файл может быть закрыт и открыт заново внутри — поэтому FILE**.
-*/
-static void um_log_write_pending(FILE **pf)
+ * Записывает всё, что ещё не в файле. Вызывается только под s_file_mutex.
+ * Файл может быть закрыт и открыт заново внутри — поэтому FILE**.
+ *
+ * @return 1 — что-то записано, 0 — нечего писать, -1 — ошибка записи
+ */
+static int um_log_write_pending(FILE **pf)
 {
     uint32_t target;
     uint64_t now_us = (uint64_t)esp_timer_get_time();
@@ -436,31 +589,35 @@ static void um_log_write_pending(FILE **pf)
     }
     target = s_seq;
     portEXIT_CRITICAL(&s_ring_lock);
-    if (target <= s_flushed_seq || pf == NULL || *pf == NULL)
+    if (target <= s_flushed_seq)
+    {
+        return 0;
+    }
+    if (pf == NULL || *pf == NULL)
     {
         if (pf != NULL && *pf == NULL)
         {
-            portENTER_CRITICAL(&s_ring_lock);
-            s_write_errors++;
-            portEXIT_CRITICAL(&s_ring_lock);
+            um_log_mark_write_error();
         }
-        return;
+        return -1;
     }
-    FILE *f = *pf; /* Если writer отстал больше чем на кольцо — склеиваем потерю в одну строку. */
+    FILE *f = *pf;
     long file_size = 0;
     struct stat st;
     if (stat(UM_LOG_PATH_NEW, &st) == 0)
         file_size = (long)st.st_size;
-    if (target - s_flushed_seq > UM_LOG_SLOTS)
+
+    /* Бюджет строк на один flush: защита от шторма ошибок. */
+    uint32_t budget = (uint32_t)CONFIG_UM_CFG_LOG_BUDGET_LINES;
+    uint32_t pending = target - s_flushed_seq;
+    if (budget > 0 && pending > budget)
     {
-        uint32_t skip = target - s_flushed_seq - UM_LOG_SLOTS;
-        int written = fprintf(f, "! %" PRIu32 " messages dropped (journal overflow)\n", skip);
+        uint32_t skip = pending - budget;
+        int written = fprintf(f, "! %" PRIu32 " messages dropped (journal rate limit)\n", skip);
         if (written < 0)
         {
-            portENTER_CRITICAL(&s_ring_lock);
-            s_write_errors++;
-            portEXIT_CRITICAL(&s_ring_lock);
-            return;
+            um_log_mark_write_error();
+            return -1;
         }
         file_size += written;
         portENTER_CRITICAL(&s_ring_lock);
@@ -468,6 +625,25 @@ static void um_log_write_pending(FILE **pf)
         portEXIT_CRITICAL(&s_ring_lock);
         s_flushed_seq += skip;
     }
+
+    /* Если writer отстал больше чем на кольцо — склеиваем потерю в одну строку. */
+    if (target - s_flushed_seq > UM_LOG_SLOTS)
+    {
+        uint32_t skip = target - s_flushed_seq - UM_LOG_SLOTS;
+        int written = fprintf(f, "! %" PRIu32 " messages dropped (journal overflow)\n", skip);
+        if (written < 0)
+        {
+            um_log_mark_write_error();
+            return -1;
+        }
+        file_size += written;
+        portENTER_CRITICAL(&s_ring_lock);
+        s_dropped += skip;
+        portEXIT_CRITICAL(&s_ring_lock);
+        s_flushed_seq += skip;
+    }
+
+    int written_total = 0;
     for (uint32_t n = s_flushed_seq + 1; n <= target; n++)
     {
         um_log_rec_t rec;
@@ -488,12 +664,11 @@ static void um_log_write_pending(FILE **pf)
         }
         if (written < 0)
         {
-            portENTER_CRITICAL(&s_ring_lock);
-            s_write_errors++;
-            portEXIT_CRITICAL(&s_ring_lock);
-            return;
+            um_log_mark_write_error();
+            return -1;
         }
         s_flushed_seq = n;
+        written_total++;
         if (written > 0)
             file_size += written;
         if (file_size >= (long)CONFIG_UM_CFG_LOG_FILE_LIMIT)
@@ -503,16 +678,17 @@ static void um_log_write_pending(FILE **pf)
             *pf = fopen(UM_LOG_PATH_NEW, "a");
             if (*pf == NULL)
             {
-                portENTER_CRITICAL(&s_ring_lock);
-                s_write_errors++;
-                portEXIT_CRITICAL(&s_ring_lock);
-                return;
+                um_log_mark_write_error();
+                return -1;
             }
             f = *pf;
             file_size = 0;
         }
     }
+
+    return written_total > 0 ? 1 : 0;
 }
+
 static void um_log_writer_task(void *arg)
 {
     (void)arg;
@@ -537,21 +713,57 @@ static void um_log_writer_task(void *arg)
             continue;
         }
 
+        /* Backoff после ошибок записи: не долбим ФС и не плодим ошибки. */
+        if (s_backoff_until_us != 0 &&
+            (uint64_t)esp_timer_get_time() < s_backoff_until_us)
+        {
+            xSemaphoreGive(s_file_mutex);
+            continue;
+        }
+
+        /* Без смонтированной ФС писать некуда: кольцо работает в RAM. */
+        if (!um_storage_is_mounted())
+        {
+            xSemaphoreGive(s_file_mutex);
+            continue;
+        }
+
+        /* При нехватке heap не открываем файл: записи остаются в RAM. */
+        if (CONFIG_UM_CFG_LOG_MIN_HEAP > 0 &&
+            esp_get_free_heap_size() < CONFIG_UM_CFG_LOG_MIN_HEAP)
+        {
+            xSemaphoreGive(s_file_mutex);
+            continue;
+        }
+
+        um_storage_lock();
         FILE *f = fopen(UM_LOG_PATH_NEW, "a");
+        if (f == NULL)
+        {
+            um_storage_unlock();
+            um_log_mark_write_error();
+            xSemaphoreGive(s_file_mutex);
+            continue;
+        }
+
+        int result = um_log_write_pending(&f);
         if (f != NULL)
         {
-            um_log_write_pending(&f);
-            if (f != NULL)
-            {
-                fclose(f);
-            }
+            fclose(f);
         }
-        else
+        um_storage_unlock();
+        if (result < 0)
         {
+            um_log_mark_write_error();
+        }
+        else if (result > 0)
+        {
+            um_log_mark_write_ok();
             portENTER_CRITICAL(&s_ring_lock);
-            s_write_errors++;
+            s_flush_count++;
             portEXIT_CRITICAL(&s_ring_lock);
         }
+
         xSemaphoreGive(s_file_mutex);
     }
 }
@@ -594,9 +806,13 @@ esp_err_t um_log_init(void)
     s_flushed_seq = 0;
     s_dropped = 0;
     s_write_errors = 0;
+    s_flush_count = 0;
+    s_backoff_us = 0;
+    s_backoff_until_us = 0;
     s_asm_len = 0;
     s_skip_ansi = false;
     s_truncated = false;
+    um_log_parse_tag_levels();
     um_log_reset_dedup_locked();
     s_file_mutex = xSemaphoreCreateMutex();
     if (s_file_mutex == NULL)
@@ -664,6 +880,10 @@ void um_log_flush_sync(void)
     {
         return;
     }
+    if (!um_storage_is_mounted())
+    {
+        return;
+    }
     if (xSemaphoreTake(s_file_mutex, pdMS_TO_TICKS(200)) != pdTRUE)
     {
         return;
@@ -672,16 +892,45 @@ void um_log_flush_sync(void)
     portENTER_CRITICAL(&s_ring_lock);
     um_log_flush_dup_locked();
     portEXIT_CRITICAL(&s_ring_lock);
+    um_storage_lock();
     FILE *f = fopen(UM_LOG_PATH_NEW, "a");
     if (f != NULL)
     {
-        um_log_write_pending(&f);
+        int result = um_log_write_pending(&f);
         if (f != NULL)
         {
             fclose(f);
         }
+        um_storage_unlock();
+        if (result < 0)
+        {
+            um_log_mark_write_error();
+        }
+        else if (result > 0)
+        {
+            um_log_mark_write_ok();
+            portENTER_CRITICAL(&s_ring_lock);
+            s_flush_count++;
+            portEXIT_CRITICAL(&s_ring_lock);
+        }
+    }
+    else
+    {
+        um_storage_unlock();
     }
     xSemaphoreGive(s_file_mutex);
+#endif
+}
+
+uint32_t um_log_get_flushes(void)
+{
+#if UM_FEATURE_ENABLED(LOG)
+    portENTER_CRITICAL(&s_ring_lock);
+    uint32_t flushes = s_flush_count;
+    portEXIT_CRITICAL(&s_ring_lock);
+    return flushes;
+#else
+    return 0;
 #endif
 }
 esp_err_t um_log_clear(void)
@@ -697,8 +946,10 @@ esp_err_t um_log_clear(void)
     if (s_file_mutex != NULL &&
         xSemaphoreTake(s_file_mutex, pdMS_TO_TICKS(500)) == pdTRUE)
     {
+        um_storage_lock();
         unlink(UM_LOG_PATH_OLD);
         unlink(UM_LOG_PATH_NEW);
+        um_storage_unlock();
         xSemaphoreGive(s_file_mutex);
     }
 #endif
@@ -798,6 +1049,7 @@ cJSON *um_log_to_json(uint16_t limit, esp_log_level_t min_level)
     cJSON_AddNumberToObject(root, "total", total);
     cJSON_AddNumberToObject(root, "dropped", dropped);
     cJSON_AddNumberToObject(root, "write_errors", errors);
+    cJSON_AddNumberToObject(root, "flushes", um_log_get_flushes());
     return root;
 #else
     cJSON *root = cJSON_CreateObject();
@@ -904,13 +1156,14 @@ esp_err_t um_log_stream_json(uint16_t limit, esp_log_level_t min_level,
 
     uint32_t total = 0, dropped = 0, errors = 0;
     um_log_stats(&total, &dropped, &errors);
-    char tail[96];
+    char tail[160];
     int tail_len = snprintf(tail, sizeof(tail),
-                            "],\"count\":%u,\"total\":%lu,\"dropped\":%lu,\"write_errors\":%lu}",
+                            "],\"count\":%u,\"total\":%lu,\"dropped\":%lu,\"write_errors\":%lu,\"flushes\":%lu}",
                             (unsigned)shown,
                             (unsigned long)total,
                             (unsigned long)dropped,
-                            (unsigned long)errors);
+                            (unsigned long)errors,
+                            (unsigned long)um_log_get_flushes());
     if (tail_len < 0)
     {
         return ESP_FAIL;
@@ -919,7 +1172,7 @@ esp_err_t um_log_stream_json(uint16_t limit, esp_log_level_t min_level,
     return emit(ctx, tail, send_len);
 #else
     static const char empty[] =
-        "{\"lines\":[],\"count\":0,\"total\":0,\"dropped\":0,\"write_errors\":0}";
+        "{\"lines\":[],\"count\":0,\"total\":0,\"dropped\":0,\"write_errors\":0,\"flushes\":0}";
     return emit(ctx, empty, sizeof(empty) - 1);
 #endif
 }

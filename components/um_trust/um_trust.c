@@ -1461,7 +1461,7 @@ static esp_err_t call_peer_impl(const char *peer_id,
         int status = esp_http_client_get_status_code(client);
         int64_t t2 = esp_timer_get_time();
 
-        ESP_LOGI(TAG, "Peer %s %s resolve=%d ms, http=%d ms, body=%d bytes (HTTP %d)",
+        ESP_LOGD(TAG, "Peer %s %s resolve=%d ms, http=%d ms, body=%d bytes (HTTP %d)",
                  peer_id, path,
                  (int)((t1 - t0) / 1000), (int)((t2 - t1) / 1000),
                  (int)resp_ctx.len, status);

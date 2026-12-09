@@ -413,10 +413,13 @@ esp_err_t um_helpers_get_systeminfo(cJSON **data)
     // Информация о SPIFFS (байты, проценты считает UI)
     size_t storage_total = 0;
     size_t storage_used = 0;
-    if (um_storage_get_info(NULL, &storage_total, &storage_used) == ESP_OK)
+    bool storage_mounted = um_storage_is_mounted();
+    cJSON *storage = cJSON_CreateObject();
+    if (storage)
     {
-        cJSON *storage = cJSON_CreateObject();
-        if (storage)
+        cJSON_AddBoolToObject(storage, "mounted", storage_mounted);
+        if (storage_mounted &&
+            um_storage_get_info(NULL, &storage_total, &storage_used) == ESP_OK)
         {
             cJSON_AddNumberToObject(storage, "total", (double)storage_total);
             cJSON_AddNumberToObject(storage, "used", (double)storage_used);
@@ -424,8 +427,8 @@ esp_err_t um_helpers_get_systeminfo(cJSON **data)
                                     (double)(storage_total > storage_used
                                                  ? storage_total - storage_used
                                                  : 0));
-            cJSON_AddItemToObject(systeminfo, "storage", storage);
         }
+        cJSON_AddItemToObject(systeminfo, "storage", storage);
     }
 
     *data = systeminfo;

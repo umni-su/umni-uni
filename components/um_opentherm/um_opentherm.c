@@ -123,16 +123,16 @@ static sensor_state_t sensor_state = SENSOR_BOILER_TEMP;
 
 static void um_ot_print_sensor_status(void)
 {
-    ESP_LOGI(TAG, "OT: CH=%s DHW=%s Flame=%s Fault=%s Diag=%s",
+    ESP_LOGD(TAG, "OT: CH=%s DHW=%s Flame=%s Fault=%s Diag=%s",
              ot_data.central_heating_active ? "ON" : "OFF",
              ot_data.hot_water_active ? "ON" : "OFF",
              ot_data.flame_on ? "ON" : "OFF",
              ot_data.is_fault ? "YES" : "NO",
              ot_data.diagnostic ? "YES" : "NO");
-    ESP_LOGI(TAG, "OT: T_ch=%.1f T_ret=%.1f T_dhw=%.1f T_out=%.1f",
+    ESP_LOGD(TAG, "OT: T_ch=%.1f T_ret=%.1f T_dhw=%.1f T_out=%.1f",
              ot_data.boiler_temperature, ot_data.return_temperature,
              ot_data.dhw_temperature, ot_data.outside_temperature);
-    ESP_LOGI(TAG, "OT: mod=%.1f%% P=%.1fbar F=%.1fl/min cap=%dkW min=%d%%",
+    ESP_LOGD(TAG, "OT: mod=%.1f%% P=%.1fbar F=%.1fl/min cap=%dkW min=%d%%",
              ot_data.modulation, ot_data.pressure, ot_data.flow_rate,
              ot_data.cap_mod.kw, ot_data.cap_mod.min_modulation);
 }
@@ -146,7 +146,7 @@ void um_opentherm_event_handler(void *handler_arg, esp_event_base_t base, int32_
     bool ch_en = (id == UMNI_EVENT_OPENTHERM_CH_ON);
 
     um_ot_update_state(ch_en, ot_data.dhw_sp, ot_data.ch_sp);
-    ESP_LOGI(TAG, "OT CH triggered by event. OT is %s", ch_en ? "ON" : "OFF");
+    ESP_LOGD(TAG, "OT CH triggered by event. OT is %s", ch_en ? "ON" : "OFF");
 }
 
 /**
@@ -616,15 +616,11 @@ static void um_ot_refresh_faults(bool force)
         return;
     fault_logged = true;
 
-    ESP_LOGE(TAG, "=== FAULT DETECTED ===");
-    ESP_LOGE(TAG, "Fault code: %u, Diagnostic code: %u",
-             (unsigned)(uint8_t)flags.fault_code, flags.diag_code);
-    ESP_LOGE(TAG, "Service request: %d, remote reset: %d",
-             flags.is_service_request, flags.can_reset);
-    ESP_LOGE(TAG, "Low water pressure: %d", flags.is_low_water_press);
-    ESP_LOGE(TAG, "Gas/flame fault: %d", flags.is_gas_flame_fault);
-    ESP_LOGE(TAG, "Air pressure fault: %d", flags.is_air_press_fault);
-    ESP_LOGE(TAG, "Water over temperature: %d", flags.is_water_over_temp);
+    ESP_LOGE(TAG, "Fault: code=%u diag=%u service=%d reset=%d low_press=%d gas=%d air=%d overtemp=%d",
+             (unsigned)(uint8_t)flags.fault_code, flags.diag_code,
+             flags.is_service_request, flags.can_reset,
+             flags.is_low_water_press, flags.is_gas_flame_fault,
+             flags.is_air_press_fault, flags.is_water_over_temp);
 }
 
 static bool um_ot_response_ok(void)

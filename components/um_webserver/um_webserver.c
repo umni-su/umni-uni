@@ -422,7 +422,7 @@ esp_err_t um_webserver_base_get_handler(
     }
 
     cJSON_Delete(root);
-    ESP_LOGI(REST_TAG, "URI %s, heap before: %ld", req->uri, esp_get_free_heap_size());
+    ESP_LOGD(REST_TAG, "URI %s, heap before: %ld", req->uri, esp_get_free_heap_size());
     return http_ret;
 }
 
@@ -679,7 +679,7 @@ static esp_err_t base_post_handler_from(
     cJSON_Delete(root);
     cJSON_Delete(input);
 
-    ESP_LOGI(REST_TAG, "URI %s, heap before: %ld", req->uri, esp_get_free_heap_size());
+    ESP_LOGD(REST_TAG, "URI %s, heap before: %ld", req->uri, esp_get_free_heap_size());
 
     return http_ret;
 }
@@ -3024,7 +3024,7 @@ static esp_err_t ota_handler_wrapper(httpd_req_t *req)
  */
 static esp_err_t um_webserver_static_handler(httpd_req_t *req)
 {
-    ESP_LOGI(REST_TAG, "Statix file query: %s", req->uri);
+    ESP_LOGD(REST_TAG, "Statix file query: %s", req->uri);
 
     // Возвращаем тестовую HTML страницу
     httpd_resp_set_type(req, "text/html");
