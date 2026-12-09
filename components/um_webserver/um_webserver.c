@@ -1590,6 +1590,60 @@ static esp_err_t um_webserver_put_cron(httpd_req_t *req, cJSON *input, cJSON **o
         }
     }
 
+    for (int i = 0; i < rule_count; i++)
+    {
+        cJSON *rule = cJSON_GetArrayItem(input, i);
+        cJSON *actions = cJSON_GetObjectItem(rule, "actions");
+        cJSON *consts = actions ? cJSON_GetObjectItem(actions, "const") : NULL;
+        if (!consts)
+            continue;
+        if (!cJSON_IsObject(consts))
+            return ESP_ERR_INVALID_ARG;
+
+        for (cJSON *cv = consts->child; cv; cv = cv->next)
+        {
+            if (!cv->string || !cv->string[0])
+                return ESP_ERR_INVALID_ARG;
+
+            for (cJSON *dup = cv->next; dup; dup = dup->next)
+            {
+                if (dup->string && strcmp(dup->string, cv->string) == 0)
+                {
+                    ESP_LOGW(REST_TAG, "Duplicate const in cron: %s", cv->string);
+                    return ESP_ERR_INVALID_ARG;
+                }
+            }
+
+            um_const_t c;
+            if (um_consts_get(cv->string, &c) != ESP_OK)
+            {
+                ESP_LOGW(REST_TAG, "Unknown const in cron actions: %s", cv->string);
+                return ESP_ERR_INVALID_ARG;
+            }
+
+            if (c.type == UM_CONST_TYPE_BOOL)
+            {
+                if (!cJSON_IsBool(cv) &&
+                    !(cJSON_IsNumber(cv) &&
+                      (cv->valuedouble == 0.0 || cv->valuedouble == 1.0)))
+                {
+                    ESP_LOGW(REST_TAG, "Const %s must be boolean", cv->string);
+                    return ESP_ERR_INVALID_ARG;
+                }
+            }
+            else
+            {
+                if (!cJSON_IsNumber(cv) || !isfinite(cv->valuedouble) ||
+                    (c.has_min && cv->valuedouble < c.min) ||
+                    (c.has_max && cv->valuedouble > c.max))
+                {
+                    ESP_LOGW(REST_TAG, "Const %s value is invalid", cv->string);
+                    return ESP_ERR_INVALID_ARG;
+                }
+            }
+        }
+    }
+
     esp_err_t err = um_cron_set_config(input);
     if (err != ESP_OK)
     {

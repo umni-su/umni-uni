@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -34,7 +35,7 @@ static const char *TAG = "cron";
 
 #define CRON_FILE "/spiffs/cron.json"
 
-#define CRON_TASK_STACK 2048
+#define CRON_TASK_STACK 4096
 #define CRON_TASK_PRIORITY 2
 #define CRON_NTP_POLL_MS 2000
 
@@ -45,6 +46,8 @@ static const char *TAG = "cron";
 #define ACT_BOOL 0
 #define ACT_SET 1
 #define ACT_TOGGLE 2
+#define ACT_CONST_NUM 3
+#define ACT_CONST_BOOL 4
 
 #define SUB_NONE 0
 #define SUB_CH 1
@@ -59,6 +62,7 @@ typedef struct
     uint8_t kind;
     uint8_t value;
     uint8_t cref; // 0 = литерал, иначе индекс+1 в таблице имён констант
+    double value_d; // значение для ACT_CONST_NUM/ACT_CONST_BOOL
 } um_cron_action_t;
 
 typedef struct
@@ -365,10 +369,86 @@ static int ref_intern(cron_parse_ctx_t *ctx, const char *name)
     return (int)(*ctx->ref_count)++;
 }
 
+static esp_err_t add_const_action(cron_parse_ctx_t *ctx, const char *name,
+                                  cJSON *value)
+{
+    um_cron_rule_t *rule = ctx ? ctx->rule : NULL;
+    if (!rule || !name || !name[0] || !value)
+        return ESP_ERR_INVALID_ARG;
+    if (rule->action_count >= UM_CRON_MAX_ACTIONS)
+    {
+        ESP_LOGW(TAG, "Too many actions in rule %s, skipping const", rule->name);
+        return ESP_ERR_NO_MEM;
+    }
+
+    um_const_t c;
+    if (um_consts_get(name, &c) != ESP_OK)
+    {
+        ESP_LOGW(TAG, "Rule %s: unknown const %s", rule->name, name);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t kind;
+    double v;
+    if (c.type == UM_CONST_TYPE_BOOL)
+    {
+        if (cJSON_IsBool(value))
+            v = cJSON_IsTrue(value) ? 1.0 : 0.0;
+        else if (cJSON_IsNumber(value) &&
+                 (value->valuedouble == 0.0 || value->valuedouble == 1.0))
+            v = value->valuedouble;
+        else
+        {
+            ESP_LOGW(TAG, "Rule %s: const %s must be boolean", rule->name, name);
+            return ESP_ERR_INVALID_ARG;
+        }
+        kind = ACT_CONST_BOOL;
+    }
+    else
+    {
+        if (!cJSON_IsNumber(value) || !isfinite(value->valuedouble))
+        {
+            ESP_LOGW(TAG, "Rule %s: const %s must be a number", rule->name, name);
+            return ESP_ERR_INVALID_ARG;
+        }
+        v = value->valuedouble;
+        if ((c.has_min && v < c.min) || (c.has_max && v > c.max))
+        {
+            ESP_LOGW(TAG, "Rule %s: const %s value %.3f is out of range",
+                     rule->name, name, v);
+            return ESP_ERR_INVALID_ARG;
+        }
+        kind = ACT_CONST_NUM;
+    }
+
+    int ref = ref_intern(ctx, name);
+    if (ref < 0)
+        return ESP_ERR_INVALID_ARG;
+
+    uint8_t cref = (uint8_t)(ref + 1);
+    for (uint8_t i = 0; i < rule->action_count; i++)
+    {
+        const um_cron_action_t *a = &rule->actions[i];
+        if ((a->kind == ACT_CONST_NUM || a->kind == ACT_CONST_BOOL) &&
+            a->cref == cref)
+        {
+            ESP_LOGW(TAG, "Rule %s: duplicate const action %s", rule->name, name);
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    um_cron_action_t dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.kind = kind;
+    dst.cref = cref;
+    dst.value_d = v;
+    rule->actions[rule->action_count++] = dst;
+    return ESP_OK;
+}
+
 static esp_err_t fill_action(cron_parse_ctx_t *ctx, um_capability_t cap,
                              uint8_t subtype, uint8_t kind,
-                             cJSON *value, um_cron_action_t *dst)
-{
+                             cJSON *value, um_cron_action_t *dst){
     if (!um_capabilities_has(cap))
     {
         ESP_LOGW(TAG, "Capability %s is not enabled, skipping action", safe_cap_name(cap));
@@ -458,7 +538,23 @@ static esp_err_t parse_actions(cJSON *actions, cron_parse_ctx_t *ctx)
         if (!key)
             continue;
 
-        if (strcmp(key, "opentherm") == 0)
+        if (strcmp(key, "const") == 0)
+        {
+            if (!cJSON_IsObject(item))
+            {
+                ESP_LOGW(TAG, "Rule %s: const actions must be an object", rule->name);
+                continue;
+            }
+            for (cJSON *cv = item->child; cv; cv = cv->next)
+            {
+                if (!cv->string)
+                    continue;
+                add_const_action(ctx, cv->string, cv);
+                if (rule->action_count >= UM_CRON_MAX_ACTIONS)
+                    break;
+            }
+        }
+        else if (strcmp(key, "opentherm") == 0)
         {
             if (!cJSON_IsObject(item))
             {
@@ -552,6 +648,9 @@ static bool resolve_setpoint(const um_cron_action_t *action, uint8_t *out)
 
 static void execute_action(const um_cron_action_t *action)
 {
+    if (action->kind == ACT_CONST_NUM || action->kind == ACT_CONST_BOOL)
+        return;
+
     if (action->subtype == SUB_NONE)
     {
 #if UM_FEATURE_ENABLED(OUTPUTS)
@@ -734,8 +833,39 @@ static void cron_task(void *arg)
             continue;
         }
 
+        um_const_set_t const_sets[UM_CRON_MAX_ACTIONS];
+        size_t const_count = 0;
+
         for (uint8_t i = 0; i < total; i++)
-            execute_action(&snapshot[i]);
+        {
+            const um_cron_action_t *action = &snapshot[i];
+            if (action->kind != ACT_CONST_NUM && action->kind != ACT_CONST_BOOL)
+                continue;
+            if (!action->cref || action->cref > s_exec_ref_count ||
+                const_count >= UM_CRON_MAX_ACTIONS)
+                continue;
+            const_sets[const_count].name = s_exec_refs[action->cref - 1];
+            const_sets[const_count].value = action->value_d;
+            const_count++;
+        }
+
+        if (const_count > 0)
+        {
+            esp_err_t err = um_consts_set_values(const_sets, const_count);
+            if (err != ESP_OK)
+                ESP_LOGW(TAG, "Failed to apply %u const(s): %s",
+                         (unsigned)const_count, esp_err_to_name(err));
+            else
+                ESP_LOGI(TAG, "Applied %u const(s)", (unsigned)const_count);
+        }
+
+        for (uint8_t i = 0; i < total; i++)
+        {
+            const um_cron_action_t *action = &snapshot[i];
+            if (action->kind == ACT_CONST_NUM || action->kind == ACT_CONST_BOOL)
+                continue;
+            execute_action(action);
+        }
 
         if (total > 0)
             ESP_LOGI(TAG, "Fired %d action(s) at %02d:%02d",
@@ -766,6 +896,7 @@ static cJSON *build_actions_json_locked(const um_cron_rule_t *rule,
     if (!obj)
         return NULL;
     cJSON *ot = NULL;
+    cJSON *const_obj = NULL;
 
     for (uint8_t i = 0; i < rule->action_count; i++)
     {
@@ -776,6 +907,24 @@ static cJSON *build_actions_json_locked(const um_cron_rule_t *rule,
             if (!refs || action->cref > UM_CONSTS_MAX)
                 continue;
             ref_name = refs[action->cref - 1];
+        }
+
+        if (action->kind == ACT_CONST_NUM || action->kind == ACT_CONST_BOOL)
+        {
+            if (!ref_name || !ref_name[0])
+                continue;
+            if (!const_obj)
+            {
+                const_obj = cJSON_CreateObject();
+                if (!const_obj)
+                    break;
+                cJSON_AddItemToObject(obj, "const", const_obj);
+            }
+            if (action->kind == ACT_CONST_BOOL)
+                cJSON_AddBoolToObject(const_obj, ref_name, action->value_d != 0.0);
+            else
+                cJSON_AddNumberToObject(const_obj, ref_name, action->value_d);
+            continue;
         }
 
         if (action->cap == UM_CAP_OPENTHERM)

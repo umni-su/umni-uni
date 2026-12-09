@@ -92,6 +92,21 @@ extern "C"
     /** @brief Установить значение bool-константы. */
     esp_err_t um_consts_set_bool(const char *name, bool value);
 
+    /**
+     * @brief Пакетно установить значения констант.
+     *
+     * Проверяет все элементы до применения, пишет файл один раз и публикует
+     * UMNI_EVENT_CONST_CHANGED по каждой изменившейся константе. При ошибке
+     * не применяет изменения частично.
+     */
+    typedef struct
+    {
+        const char *name;
+        double value;
+    } um_const_set_t;
+
+    esp_err_t um_consts_set_values(const um_const_set_t *items, size_t count);
+
     /** @brief Сбросить значение в default. */
     esp_err_t um_consts_reset(const char *name);
 

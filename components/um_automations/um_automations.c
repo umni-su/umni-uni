@@ -947,12 +947,16 @@ static void seed_const_terms_locked(void)
     }
 }
 
-/* Реакция на изменение/удаление константы. */
+/* Реакция на изменение/удаление константы.
+ *
+ * Пересчитываем ВСЕ термы, зависящие от констант, а не только совпавшие по
+ * имени: cron может менять несколько констант пакетом, и к моменту первого
+ * события все значения уже финальные. Так автоматизация не срабатывает на
+ * промежуточном состоянии.
+ */
 static void handle_const_changed_locked(const um_event_const_payload_t *p)
 {
-    if (!p || !p->name[0])
-        return;
-
+    (void)p;
     bool changed = false;
     int64_t now = now_ms();
 
@@ -965,40 +969,42 @@ static void handle_const_changed_locked(const um_event_const_payload_t *p)
         for (int t = 0; t < cond->term_count; t++)
         {
             um_automation_term_t *term = &cond->terms[t];
-            bool is_source = (term->flags & UM_AUTO_TERM_SOURCE_CONST) &&
-                             strcmp(term->subtype, p->name) == 0;
-            bool is_rhs = term->value_const[0] &&
-                          strcmp(term->value_const, p->name) == 0;
+            bool is_source = (term->flags & UM_AUTO_TERM_SOURCE_CONST) != 0;
+            bool is_rhs = term->value_const[0] != 0;
             if (!is_source && !is_rhs)
                 continue;
-
-            if (!p->valid)
-            {
-                s_term_valid[i][t] = false;
-                s_term_state[i][t] = false;
-                changed = true;
-                continue;
-            }
 
             double threshold = 0.0;
             if (!resolve_threshold(term, &threshold))
             {
-                s_term_valid[i][t] = false;
-                s_term_state[i][t] = false;
-                changed = true;
+                if (s_term_valid[i][t])
+                {
+                    s_term_valid[i][t] = false;
+                    s_term_state[i][t] = false;
+                    changed = true;
+                }
                 continue;
             }
 
-            double sensor_value = 0.0;
+            double value = 0.0;
             bool have_value = false;
             if (is_source)
             {
-                sensor_value = p->value;
+                if (um_consts_get_value(term->subtype, &value) != ESP_OK)
+                {
+                    if (s_term_valid[i][t])
+                    {
+                        s_term_valid[i][t] = false;
+                        s_term_state[i][t] = false;
+                        changed = true;
+                    }
+                    continue;
+                }
                 have_value = true;
             }
             else if (s_term_valid[i][t])
             {
-                sensor_value = s_term_value[i][t];
+                value = s_term_value[i][t];
                 have_value = true;
             }
 
@@ -1008,12 +1014,12 @@ static void handle_const_changed_locked(const um_event_const_payload_t *p)
             bool prev = s_term_state[i][t];
             if (is_source)
             {
-                s_term_value[i][t] = (float)p->value;
+                s_term_value[i][t] = (float)value;
                 s_term_ts_ms[i][t] = now;
                 s_term_valid[i][t] = true;
             }
             s_term_state[i][t] =
-                evaluate_condition(term->op, sensor_value, threshold, term->hysteresis, prev);
+                evaluate_condition(term->op, value, threshold, term->hysteresis, prev);
             changed = true;
         }
     }

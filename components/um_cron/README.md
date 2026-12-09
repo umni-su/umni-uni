@@ -50,6 +50,7 @@
 | --- | --- | --- |
 | `out1`…`out8` | `true`/`false`/`"toggle"` | `um_dio_set_output()` / `um_dio_toggle_output()` |
 | `oc1`, `oc2` | `true`/`false`/`"toggle"` | `um_opencollectors_set()` / `um_opencollectors_toggle()` |
+| `const` | объект `{ "ИМЯ": значение }` | `um_consts_set_values()` |
 | `opentherm.ch`, `opentherm.dhw` | `true`/`false`/`"toggle"` | `um_ot_set_ch_en()`, `um_ot_set_dhw_en()` |
 | `opentherm.ch_sp`, `opentherm.dhw_sp` | число `0..100`, °C или имя константы `um_consts` | `um_ot_set_ch_setpoint()`, `um_ot_set_dhw_setpoint()` |
 
@@ -61,9 +62,26 @@ warning в лог (в 0 уставка не пишется).
 {
   "name": "Ночь",
   "cron": "0 22 * * *",
-  "actions": { "opentherm": { "ch_sp": "UM_TEMP_NIGHT" } }
+  "actions": {
+    "const": {
+      "UM_TEMP_COMFORT": 18.5,
+      "UM_NIGHT_MODE": true
+    },
+    "opentherm": { "ch_sp": "UM_TEMP_COMFORT" }
+  }
 }
 ```
+
+`const` принимает объект «имя константы → значение». Для `number`-константы
+значение — число (проверяется по `min`/`max`), для `bool` — `true`/`false`
+или `0`/`1`. Неизвестное имя, неверный тип или выход за диапазон пропускаются
+с предупреждением при загрузке файла; `PUT /api/cron` отклоняет такой конфиг.
+
+Все `const`-действия применяются **одним пакетом до остальных действий**
+(одна запись `consts.json`, затем остальные действия в исходном порядке).
+Поэтому `ch_sp`/`dhw_sp` в том же правиле уже видят новое значение, а
+`um_automations` пересчитывает правила по конечному состоянию без
+промежуточных срабатываний.
 
 Ключи выключенных в прошивке capabilities пропускаются с предупреждением в лог.
 

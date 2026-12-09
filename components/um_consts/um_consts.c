@@ -586,56 +586,116 @@ char *um_consts_get_json(void)
 /* Изменение                                                           */
 /* ------------------------------------------------------------------ */
 
-esp_err_t um_consts_set_value(const char *name, double value)
+esp_err_t um_consts_set_values(const um_const_set_t *items, size_t count)
 {
-    if (!s_lock || !name || !name[0])
+    if (!s_lock || !items || count == 0 || count > UM_CONSTS_MAX)
         return ESP_ERR_INVALID_ARG;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
         return ESP_ERR_TIMEOUT;
 
-    int idx = find_locked(name);
-    if (idx < 0)
+    /* Сначала проверяем весь пакет, чтобы не применить его частично. */
+    for (size_t i = 0; i < count; i++)
     {
-        xSemaphoreGive(s_lock);
-        return ESP_ERR_NOT_FOUND;
+        if (!items[i].name || !items[i].name[0])
+        {
+            xSemaphoreGive(s_lock);
+            return ESP_ERR_INVALID_ARG;
+        }
+        int idx = find_locked(items[i].name);
+        if (idx < 0)
+        {
+            xSemaphoreGive(s_lock);
+            return ESP_ERR_NOT_FOUND;
+        }
+        double value = items[i].value;
+        if (s_consts[idx].type == UM_CONST_TYPE_BOOL)
+            value = (value != 0.0) ? 1.0 : 0.0;
+        if (!value_in_range(&s_consts[idx], value))
+        {
+            ESP_LOGW(TAG, "Const %s: value %.3f is out of range", items[i].name, value);
+            xSemaphoreGive(s_lock);
+            return ESP_ERR_INVALID_ARG;
+        }
     }
 
-    um_const_t updated = s_consts[idx];
-    double old_value = updated.value;
-
-    if (updated.type == UM_CONST_TYPE_BOOL)
-        value = (value != 0.0) ? 1.0 : 0.0;
-
-    if (!value_in_range(&updated, value))
+    um_const_t single;
+    um_const_t *changed = &single;
+    if (count > 1)
     {
-        ESP_LOGW(TAG, "Const %s: value %.3f is out of range", name, value);
-        xSemaphoreGive(s_lock);
-        return ESP_ERR_INVALID_ARG;
+        changed = malloc(count * sizeof(*changed));
+        if (!changed)
+        {
+            xSemaphoreGive(s_lock);
+            return ESP_ERR_NO_MEM;
+        }
     }
 
-    if (fabs(updated.value - value) < 1e-9)
+    size_t changed_count = 0;
+    memcpy(s_tx, s_consts, sizeof(s_tx));
+
+    for (size_t i = 0; i < count; i++)
     {
+        int idx = find_locked(items[i].name);
+        double value = items[i].value;
+        if (s_tx[idx].type == UM_CONST_TYPE_BOOL)
+            value = (value != 0.0) ? 1.0 : 0.0;
+        if (fabs(s_tx[idx].value - value) < 1e-9)
+            continue;
+
+        s_tx[idx].value = value;
+
+        /* Одинаковые имена в пакете: обновляем один снимок для события. */
+        bool duplicate = false;
+        for (size_t j = 0; j < changed_count; j++)
+        {
+            if (strcmp(changed[j].name, s_tx[idx].name) == 0)
+            {
+                changed[j] = s_tx[idx];
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate)
+            changed[changed_count++] = s_tx[idx];
+    }
+
+    if (changed_count == 0)
+    {
+        if (count > 1)
+            free(changed);
         xSemaphoreGive(s_lock);
         return ESP_OK;
     }
 
-    updated.value = value;
-    s_consts[idx] = updated;
+    esp_err_t err = write_locked(s_tx, s_count);
+    if (err == ESP_OK)
+        memcpy(s_consts, s_tx, sizeof(s_consts));
 
-    esp_err_t err = write_locked(s_consts, s_count);
-    if (err != ESP_OK)
-    {
-        s_consts[idx].value = old_value;
-        xSemaphoreGive(s_lock);
-        return err;
-    }
-
-    um_const_t snapshot = s_consts[idx];
     xSemaphoreGive(s_lock);
 
-    publish_after_unlock(&snapshot, true);
-    ESP_LOGD(TAG, "Const %s = %.3f", snapshot.name, snapshot.value);
-    return ESP_OK;
+    if (err == ESP_OK)
+    {
+        for (size_t i = 0; i < changed_count; i++)
+        {
+            publish_after_unlock(&changed[i], true);
+            ESP_LOGD(TAG, "Const %s = %.3f", changed[i].name, changed[i].value);
+        }
+    }
+
+    if (count > 1)
+        free(changed);
+    return err;
+}
+
+esp_err_t um_consts_set_value(const char *name, double value)
+{
+    if (!name || !name[0])
+        return ESP_ERR_INVALID_ARG;
+    um_const_set_t item = {
+        .name = name,
+        .value = value,
+    };
+    return um_consts_set_values(&item, 1);
 }
 
 esp_err_t um_consts_set_bool(const char *name, bool value)
