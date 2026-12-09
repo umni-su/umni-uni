@@ -630,6 +630,7 @@ build/                         артефакты сборки (в git не хр
 | `um_capabilities` | реестр включённых возможностей устройства |
 | `um_nvs`, `um_storage`, `um_store` | NVS, SPIFFS (`/spiffs`), JSON-хранилище |
 | `um_log` | журнал событий: кольцо в ОЗУ + ротация в SPIFFS, REST `/api/log` |
+| `um_backup` | выгрузка/загрузка файлов `/spiffs` по REST (`/api/storage/*`), admin-only |
 | `um_network`, `um_wifi`, `um_ethernet` | сеть: Wi-Fi и W5500 (SPI) |
 | `um_sockets`, `um_webserver` | TCP-сокеты, syslog-события, REST API + OTA |
 | `um_webhooks`, `um_trust` | вебхуки, доверенное управление (HMAC) |

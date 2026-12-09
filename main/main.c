@@ -12,6 +12,7 @@
 #include "um_capabilities.h"
 #include "um_helpers.h"
 #include "um_sockets.h"
+#include "um_backup.h"
 
 #include "esp_heap_caps.h"
 #include "esp_heap_trace.h"
@@ -385,6 +386,12 @@ void um_main_connected_handler(void *arg, esp_event_base_t base, int32_t id, voi
 
 #if UM_FEATURE_ENABLED(WEBSERVER)
         um_webserver_start();
+        /* Raw-endpoint'ы api/storage живут вне um_webserver и должны
+         * перерегистрироваться после каждого старта сервера. */
+        um_backup_init();
+        /* Catch-all GET-шаблон обязан быть последним, иначе перехватывает
+         * API-хендлеры, зарегистрированные после старта сервера. */
+        um_webserver_register_static_fallback();
 #endif
     }
 }

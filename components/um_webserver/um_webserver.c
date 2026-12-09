@@ -110,9 +110,14 @@ typedef struct
     esp_err_t (*process_data)(httpd_req_t *, cJSON *, cJSON **);
 } post_ctx_t;
 
+typedef struct
+{
+    esp_err_t (*handler)(httpd_req_t *);
+} raw_ctx_t;
+
 /* httpd_stop() не освобождает user_ctx зарегистрированных хендлеров,
  * поэтому контексты храняться здесь и освобождаются при остановке сервера. */
-#define UM_WEBSERVER_MAX_URI_CTX 34
+#define UM_WEBSERVER_MAX_URI_CTX 64
 static rest_server_context_t *s_rest_context = NULL;
 static void *s_uri_ctx[UM_WEBSERVER_MAX_URI_CTX];
 static size_t s_uri_ctx_count = 0;
@@ -334,6 +339,27 @@ esp_err_t post_wrapper(httpd_req_t *req)
 }
 
 /**
+ * Обертка для raw-обработчиков: только локальный администратор.
+ * Peer-HMAC сюда сознательно не пускаем — файловые операции доступны
+ * только владельцу устройства (Bearer-токен / режим конфигурации).
+ */
+static esp_err_t raw_wrapper(httpd_req_t *req)
+{
+    if (!check_auth(req))
+    {
+        ESP_LOGW(REST_TAG, "raw %s: unauthorized", req->uri);
+        return send_unauthorized(req);
+    }
+
+    raw_ctx_t *ctx = (raw_ctx_t *)req->user_ctx;
+    if (ctx == NULL || ctx->handler == NULL)
+    {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No handler");
+    }
+    return ctx->handler(req);
+}
+
+/**
  * Базовый обработчик для всех GET запросов
  * @param req HTTP запрос
  * @param get_data функция, которая заполняет data
@@ -494,6 +520,38 @@ esp_err_t um_webserver_register_delete(const char *uri, esp_err_t (*data_func)(h
     };
 
     return httpd_register_uri_handler(server, &uri_struct);
+}
+
+esp_err_t um_webserver_register_raw(const char *uri, httpd_method_t method,
+                                    esp_err_t (*handler)(httpd_req_t *req))
+{
+    if (!server || !uri || !handler)
+        return ESP_ERR_INVALID_ARG;
+
+    raw_ctx_t *ctx = um_webserver_alloc_uri_ctx(sizeof(raw_ctx_t));
+    if (!ctx)
+        return ESP_ERR_NO_MEM;
+    ctx->handler = handler;
+
+    httpd_uri_t uri_struct = {
+        .uri = uri,
+        .method = method,
+        .handler = raw_wrapper,
+        .user_ctx = ctx,
+    };
+
+    esp_err_t err = httpd_register_uri_handler(server, &uri_struct);
+    if (err != ESP_OK)
+    {
+        /* Регистрация не удалась — вернуть слот контекста, иначе повторные
+         * вызовы init'а быстро исчерпают UM_WEBSERVER_MAX_URI_CTX. */
+        if (s_uri_ctx_count > 0 && s_uri_ctx[s_uri_ctx_count - 1] == ctx)
+        {
+            s_uri_ctx[--s_uri_ctx_count] = NULL;
+        }
+        free(ctx);
+    }
+    return err;
 }
 
 /**
@@ -3088,21 +3146,9 @@ esp_err_t um_webserver_start(void)
         .user_ctx = NULL};
     httpd_register_uri_handler(server, &ota_uri);
 
-    // Обработчик для корневого пути (статический HTML)
-    httpd_uri_t root_uri = {
-        .uri = "/",
-        .method = HTTP_GET,
-        .handler = um_webserver_static_handler,
-        .user_ctx = s_rest_context};
-    httpd_register_uri_handler(server, &root_uri);
-
-    // Обработчик для index.html
-    httpd_uri_t index_uri = {
-        .uri = "/*",
-        .method = HTTP_GET,
-        .handler = um_webserver_static_handler,
-        .user_ctx = s_rest_context};
-    httpd_register_uri_handler(server, &index_uri);
+    /* Внимание: catch-all GET-шаблон с маской регистрируется отдельно, через
+     * um_webserver_register_static_fallback(), самым последним — иначе он
+     * перехватывает GET-хендлеры, зарегистрированные позже него. */
 
     ESP_LOGI(WEBSERVER_TAG, "Web-server started successfully");
 
@@ -3114,6 +3160,36 @@ err_start:
     um_webserver_free_uri_ctxs();
 err:
     return ESP_FAIL;
+}
+
+esp_err_t um_webserver_register_static_fallback(void)
+{
+    if (!server || !s_rest_context)
+        return ESP_ERR_INVALID_ARG;
+
+    // Обработчик для корневого пути (статический HTML)
+    httpd_uri_t root_uri = {
+        .uri = "/",
+        .method = HTTP_GET,
+        .handler = um_webserver_static_handler,
+        .user_ctx = s_rest_context};
+    esp_err_t err = httpd_register_uri_handler(server, &root_uri);
+    if (err != ESP_OK && err != ESP_ERR_HTTPD_HANDLER_EXISTS)
+        return err;
+
+    // Catch-all для SPA. Регистрируется последним: в esp_http_server
+    // побеждает первый подходящий хендлер, поэтому точные API-маршруты
+    // должны быть зарегистрированы до него.
+    httpd_uri_t index_uri = {
+        .uri = "/*",
+        .method = HTTP_GET,
+        .handler = um_webserver_static_handler,
+        .user_ctx = s_rest_context};
+    err = httpd_register_uri_handler(server, &index_uri);
+    if (err != ESP_OK && err != ESP_ERR_HTTPD_HANDLER_EXISTS)
+        return err;
+
+    return ESP_OK;
 }
 
 /**

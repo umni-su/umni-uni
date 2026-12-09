@@ -289,6 +289,11 @@ esp_err_t um_storage_get_info(const char* partition_label, size_t* total, size_t
     return ret;
 }
 
+const char* um_storage_get_base_path(void)
+{
+    return s_base_path;
+}
+
 esp_err_t um_storage_list_files(const char* path)
 {
     DIR* dir = opendir(path);

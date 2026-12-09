@@ -421,6 +421,12 @@ dependencies:
       path: components/um_trust
       type: local
     version: 1.0.0
+  um_webserver:
+    dependencies: []
+    source:
+      path: components/um_webserver
+      type: local
+    version: 1.0.0
   um_wifi:
     dependencies: []
     source:
@@ -459,7 +465,8 @@ direct_dependencies:
 - um_storage
 - um_store
 - um_trust
+- um_webserver
 - um_wifi
-manifest_hash: 60ddb397caab8f6d05002aedc3a20eb1bb0d4da7381a32886e185153fc75945e
+manifest_hash: bb12817b01771dbd22a5e027b9d556bb76660f3309831ac4d08179403ade3573
 target: esp32
 version: 3.0.0

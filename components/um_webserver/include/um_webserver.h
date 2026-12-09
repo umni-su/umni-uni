@@ -50,6 +50,36 @@ extern "C"
                                          esp_err_t (*process_func)(httpd_req_t *, cJSON *, cJSON **));
 
     /**
+     * @brief Зарегистрировать произвольный (raw) HTTP-обработчик без cJSON.
+     *
+     * Предназначено для потоковых операций: скачивание/загрузка файлов,
+     * передача бинарных данных. В отличие от register_get/post/put/delete,
+     * обработчик сам формирует заголовки и тело ответа.
+     *
+     * Авторизация: только локальный администратор (Bearer-токен, `?token=`
+     * или режим конфигурации в `um_webserver`). Peer-запросы по HMAC
+     * (`um_trust_verify_*`) к таким endpoint'ам не допускаются.
+     *
+     * @param uri     URI endpoint (например "/api/storage/file")
+     * @param method  HTTP_GET / HTTP_POST / HTTP_PUT / HTTP_DELETE
+     * @param handler обработчик, полностью формирующий ответ
+     * @return esp_err_t
+     */
+    esp_err_t um_webserver_register_raw(const char *uri, httpd_method_t method,
+                                        esp_err_t (*handler)(httpd_req_t *req));
+
+    /**
+     * @brief Зарегистрировать статические обработчики `/` и `GET *`.
+     *
+     * Должно вызываться **последним**, после регистрации всех REST-хендлеров:
+     * catch-all GET-шаблон матчится раньше хендлеров, зарегистрированных позже
+     * него (в esp_http_server порядок регистрации = приоритет).
+     *
+     * @return esp_err_t
+     */
+    esp_err_t um_webserver_register_static_fallback(void);
+
+    /**
      * @brief Инициализация и запуск веб-сервера
      *
      * @return esp_err_t

@@ -93,13 +93,20 @@ size_t um_storage_get_file_size(const char* file_path);
 
 /**
  * @brief Get storage information
- * 
+ *
  * @param partition_label Partition label (NULL for default)
  * @param total Total bytes (output)
  * @param used Used bytes (output)
  * @return esp_err_t ESP_OK on success
  */
 esp_err_t um_storage_get_info(const char* partition_label, size_t* total, size_t* used);
+
+/**
+ * @brief Получить точку монтирования файловой системы
+ *
+ * @return const char* Например "/spiffs". Строка живёт всё время работы.
+ */
+const char* um_storage_get_base_path(void);
 
 /**
  * @brief List all files in directory
