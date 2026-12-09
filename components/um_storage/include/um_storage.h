@@ -118,9 +118,11 @@ bool um_storage_is_mounted(void);
 
 /**
  * @brief Подготовить storage к esp_restart(): запретить новые записи,
- * дождаться текущей и размонтировать SPIFFS.
+ * дождаться текущей (не дольше timeout_ms) и размонтировать SPIFFS.
+ *
+ * @return ESP_OK / ESP_ERR_TIMEOUT (unmount пропущен, поможет boot check)
  */
-void um_storage_shutdown(void);
+esp_err_t um_storage_shutdown(uint32_t timeout_ms);
 
 /**
  * @brief Захватить/отпустить глобальный мьютекс storage.

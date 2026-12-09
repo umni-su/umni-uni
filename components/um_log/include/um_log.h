@@ -3,11 +3,13 @@
 
 /**
  * @file um_log.h
- * @brief Ограниченный журнал событий UMNI на базе ESP_LOG и SPIFFS
+ * @brief Ограниченный журнал событий UMNI: RAM-кольцо + опциональный syslog
  *
  * Компонент перехватывает стандартный вывод ESP-IDF через
  * esp_log_set_vprintf(), поэтому все обычные ESP_LOGI/W/E автоматически
- * попадают в журнал. Оригинальный vprintf продолжает работать, UART-лог не меняется.
+ * попадают в RAM-кольцо. Оригинальный vprintf продолжает работать, UART-лог
+ * не меняется. На SPIFFS журнал не пишется; историю между перезагрузками
+ * может сохранить только внешний syslog-приёмник (CONFIG_UM_CFG_LOG_SYSLOG).
  */
 
 #pragma once
@@ -36,7 +38,6 @@ extern "C"
 /**
  * @brief Инициализировать журнал и установить перехватчик ESP_LOG
  *
- * Должно вызываться после монтирования SPIFFS (um_storage_init).
  * При выключенной фиче UM_FEATURE_LOG функция ничего не делает и возвращает ESP_OK.
  */
 esp_err_t um_log_init(void);
@@ -76,35 +77,21 @@ esp_err_t um_log_stream_json(uint16_t limit, esp_log_level_t min_level,
                              um_log_emit_cb_t emit, void *ctx);
 
 /**
- * @brief Очистить кольцо и оба файла журнала
+ * @brief Очистить RAM-кольцо журнала
  */
 esp_err_t um_log_clear(void);
-
-/**
- * @brief Синхронно сбросить накопленные записи на диск
- *
- * Используется только в фатальных путях и в shutdown-обработчике перед
- * esp_restart(). Обычный путь — асинхронная задача writer.
- */
-void um_log_flush_sync(void);
-
-/**
- * @brief Подготовить журнал к esp_restart(): остановить приём строк,
- * синхронно сбросить накопленное и больше не писать на диск.
- */
-void um_log_shutdown(void);
 
 /**
  * @brief Счётчики журнала
  *
  * @param total        всего принято записей с момента старта
- * @param dropped      потеряно из-за переполнения кольца
- * @param write_errors ошибок записи в SPIFFS
+ * @param dropped      потеряно при переполнении кольца/батча syslog
+ * @param write_errors всегда 0 (файлового журнала нет, оставлено для API)
  */
 void um_log_stats(uint32_t *total, uint32_t *dropped, uint32_t *write_errors);
 
 /**
- * @brief Количество успешных сбросов журнала на диск с момента старта
+ * @brief Совместимость API: всегда 0, сбросов на диск больше нет
  */
 uint32_t um_log_get_flushes(void);
 

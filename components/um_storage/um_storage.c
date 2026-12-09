@@ -532,9 +532,36 @@ bool um_storage_is_mounted(void)
     return s_mounted;
 }
 
-void um_storage_shutdown(void)
+esp_err_t um_storage_shutdown(uint32_t timeout_ms)
 {
-    (void)um_storage_deinit(NULL);
+    ESP_LOGI(TAG_STORAGE, "Shutdown: unmount SPIFFS (timeout %u ms)",
+             (unsigned)timeout_ms);
+
+    /* Новые записи запрещаем сразу, затем ждём текущую. */
+    s_shutting_down = true;
+
+    if (s_lock == NULL)
+    {
+        return ESP_OK;
+    }
+
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(timeout_ms)) != pdTRUE)
+    {
+        ESP_LOGW(TAG_STORAGE,
+                 "shutdown: storage busy, unmount skipped (boot check will recover)");
+        return ESP_ERR_TIMEOUT;
+    }
+
+    esp_err_t ret = esp_vfs_spiffs_unregister(storage_partition_label());
+    s_mounted = false;
+    xSemaphoreGive(s_lock);
+
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE)
+    {
+        ESP_LOGW(TAG_STORAGE, "shutdown: unmount failed (%s)",
+                 esp_err_to_name(ret));
+    }
+    return ret;
 }
 
 void um_storage_lock(void)

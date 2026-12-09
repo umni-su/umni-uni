@@ -597,13 +597,10 @@ void shutdown_handler()
 #if UM_FEATURE_ENABLED(OPENCOLLECTORS)
     um_opencollectors_all_off();
 #endif
-#if UM_FEATURE_ENABLED(LOG)
-    /* Остановить приём логов и синхронно сбросить хвост, пока ФС ещё жива. */
-    um_log_shutdown();
-#endif
     /* Запретить новые записи, дождаться текущей и размонтировать SPIFFS:
-     * esp_restart() не должен оборвать переименование/fsync. */
-    um_storage_shutdown();
+     * esp_restart() не должен оборвать переименование/fsync. Ожидание
+     * ограничено, чтобы рестарт не завис на занятом мьютексе. */
+    um_storage_shutdown(CONFIG_UM_CFG_FS_SHUTDOWN_TIMEOUT_MS);
 }
 
 void app_main(void)

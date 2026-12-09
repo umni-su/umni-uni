@@ -24,11 +24,12 @@ menu "UMNI Configuration"
     # ============================================
     menu "Event log (um_log)"
         config UM_FEATURE_LOG
-            bool "Enable SPIFFS event journal"
+            bool "Enable RAM event journal"
             default n
             help
-                Mirrors ESP-IDF ESP_LOG* output into a bounded RAM ring and a
-                two-file rotating journal in SPIFFS. Available over REST.
+                Mirrors ESP-IDF ESP_LOG* output into a bounded RAM ring.
+                Available over REST (/api/log). Nothing is written to SPIFFS;
+                optional syslog mirror keeps history on an external receiver.
 
         config UM_CFG_LOG_MIN_LEVEL
             int "Minimum level stored in journal (1=E, 2=W, 3=I)"
@@ -63,34 +64,6 @@ menu "UMNI Configuration"
                 Identical consecutive records are collapsed into
                 "! (repeated N times)" within this window.
 
-        config UM_CFG_LOG_URGENT_COOLDOWN_MS
-            int "Minimum interval between urgent flushes (ms)"
-            default 15000
-            range 0 300000
-            depends on UM_FEATURE_LOG
-            help
-                Errors trigger an immediate disk flush, but not more often
-                than this interval. Warnings wait for the periodic flush.
-
-        config UM_CFG_LOG_BUDGET_LINES
-            int "Max lines written per flush (0 = unlimited)"
-            default 30
-            range 0 256
-            depends on UM_FEATURE_LOG
-            help
-                Rate limit for the disk writer. Excess records are dropped
-                with a single "journal rate limit" record.
-
-        config UM_CFG_LOG_MIN_HEAP
-            int "Minimum free heap to write journal (bytes)"
-            default 12288
-            range 0 65536
-            depends on UM_FEATURE_LOG
-            help
-                Skip disk flush while free heap is below this threshold.
-                Prevents SPIFFS/VFS allocations from failing under Wi-Fi
-                memory pressure. RAM ring keeps working.
-
         config UM_CFG_LOG_LINE_MAX
             int "Maximum stored line length"
             default 96
@@ -103,23 +76,33 @@ menu "UMNI Configuration"
             range 16 128
             depends on UM_FEATURE_LOG
 
-        config UM_CFG_LOG_FILE_LIMIT
-            int "Bytes per rotation file"
-            default 4096
-            range 2048 16384
+        config UM_CFG_LOG_SYSLOG
+            bool "Mirror journal to UDP syslog"
+            default n
             depends on UM_FEATURE_LOG
+            help
+                Periodically send new journal lines to the syslog receiver
+                (um_sockets, mDNS discovery, optional HMAC with web token).
+                This is the only way to keep history across reboots now that
+                the journal is RAM-only.
 
-        config UM_CFG_LOG_FLUSH_MS
-            int "Writer flush period (ms)"
-            default 60000
-            range 100 60000
-            depends on UM_FEATURE_LOG
+        config UM_CFG_LOG_SYSLOG_MIN_LEVEL
+            int "Syslog minimum level (1=E, 2=W, 3=I)"
+            default 2
+            range 1 3
+            depends on UM_CFG_LOG_SYSLOG
 
-        config UM_CFG_LOG_TASK_STACK
-            int "Writer task stack (bytes)"
-            default 4096
-            range 4096 8192
-            depends on UM_FEATURE_LOG
+        config UM_CFG_LOG_SYSLOG_FLUSH_MS
+            int "Syslog batch period (ms)"
+            default 5000
+            range 1000 60000
+            depends on UM_CFG_LOG_SYSLOG
+
+        config UM_CFG_LOG_SYSLOG_BATCH
+            int "Max lines per syslog packet"
+            default 8
+            range 1 32
+            depends on UM_CFG_LOG_SYSLOG
     endmenu
 
     # ============================================
@@ -136,6 +119,16 @@ menu "UMNI Configuration"
                 still work) and increments an NVS counter. When the counter
                 reaches this value, the partition is formatted automatically
                 so the device can operate again. 1 = format immediately.
+
+        config UM_CFG_FS_SHUTDOWN_TIMEOUT_MS
+            int "Max wait for storage quiesce on restart (ms)"
+            default 1500
+            range 100 5000
+            help
+                Before esp_restart() the storage layer forbids new writes,
+                waits for the in-flight one and unmounts SPIFFS. If the
+                mutex is still busy after this timeout, unmount is skipped
+                and the boot check recovers the filesystem instead.
     endmenu
 
     # ============================================

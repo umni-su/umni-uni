@@ -462,8 +462,10 @@ esptool.py --chip esp32 -p COM29 -b 460800 write_flash "@flash_args"
 
 Журнал событий (`um_log`, включён в `umni-c1` и `umni-c1-mini`) доступен через
 `GET /api/log?lines=50&level=I` и очищается через `DELETE /api/log`. Это
-ограниченное кольцо в ОЗУ и два файла по 8 КБ в SPIFFS; шумные теги `rest` и
-`STACK` отфильтрованы. Подробности — в `components/um_log/README.md`.
+RAM-кольцо последних 64 строк; на SPIFFS журнал не пишется. Историю между
+перезагрузками сохраняет только syslog-приёмник (`CONFIG_UM_CFG_LOG_SYSLOG`).
+Шумные теги `rest` и `STACK` отфильтрованы. Подробности — в
+`components/um_log/README.md`.
 
 ```powershell
 idf.py openocd          # запустить OpenOCD (плата ESP32-WROVER-KIT)
@@ -629,7 +631,7 @@ build/                         артефакты сборки (в git не хр
 | `um_events` | шина событий ESP-IDF (`UMNI_EVENT_*`) |
 | `um_capabilities` | реестр включённых возможностей устройства |
 | `um_nvs`, `um_storage`, `um_store` | NVS, SPIFFS (`/spiffs`), JSON-хранилище |
-| `um_log` | журнал событий: кольцо в ОЗУ + ротация в SPIFFS, REST `/api/log` |
+| `um_log` | журнал событий: RAM-кольцо + опциональный syslog, REST `/api/log` |
 | `um_backup` | выгрузка/загрузка файлов `/spiffs` по REST (`/api/storage/*`), admin-only |
 | `um_network`, `um_wifi`, `um_ethernet` | сеть: Wi-Fi и W5500 (SPI) |
 | `um_sockets`, `um_webserver` | TCP-сокеты, syslog-события, REST API + OTA |

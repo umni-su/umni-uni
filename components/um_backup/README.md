@@ -136,7 +136,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 Ответ содержит `"need_reboot": true`. Форматирование удаляет **все** файлы
 раздела (`consts.json`, `automations.json`, `cron.json`, `dio.json`,
 `adc.json`, `ntc.json`, `onewire.json`, `rf433.json`, `opencollectors.json`,
-`trust.json`, журнал `umlog.*`). NVS (Wi-Fi, логин/пароль администратора,
+`trust.json`). NVS (Wi-Fi, логин/пароль администратора,
 web-токен, настройки OpenTherm) не затрагивается.
 
 Форматирование выполняется на живой ФС (как `esp_spiffs_format`): открытые в
@@ -184,8 +184,8 @@ curl -s -H "Authorization: Bearer $TOKEN" "$HOST/api/reboot"
 - **`trust.json` содержит секреты.** Это единственная копия PSK локальных
   пар; скачивайте бэкап только по доверенному каналу (HTTPS на устройстве
   нет, поэтому используйте локальную сеть/VPN).
-- **`umlog.0` / `umlog.1`** тоже доступны для скачивания/загрузки; для
-  конфиг-бэкапа они не нужны.
+- **Журнала `umlog.*` больше нет**: `um_log` держит кольцо только в RAM,
+  на SPIFFS ничего не пишется.
 - **NVS не выгружается.** Wi-Fi/пароли/web-токен восстанавливаются вручную
   через `/api/configuration`.
 - **Полный бэкап «как есть»** (NVS + раздел + otadata) делается не по REST, а
