@@ -89,6 +89,12 @@ esp_err_t um_log_clear(void);
 void um_log_flush_sync(void);
 
 /**
+ * @brief Подготовить журнал к esp_restart(): остановить приём строк,
+ * синхронно сбросить накопленное и больше не писать на диск.
+ */
+void um_log_shutdown(void);
+
+/**
  * @brief Счётчики журнала
  *
  * @param total        всего принято записей с момента старта

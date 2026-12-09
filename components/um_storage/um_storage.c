@@ -50,6 +50,7 @@ static char s_partition_label[17] = {0};
 static int s_max_files = 8;
 static SemaphoreHandle_t s_lock = NULL;
 static bool s_mounted = false;
+static volatile bool s_shutting_down = false;
 
 static const char *storage_partition_label(void)
 {
@@ -419,6 +420,7 @@ esp_err_t um_storage_init(
     bool format_if_mount_failed)
 {
     ESP_LOGI(TAG_STORAGE, "Initializing SPIFFS");
+    s_shutting_down = false;
 
     if (s_lock == NULL)
     {
@@ -502,6 +504,11 @@ esp_err_t um_storage_deinit(const char *partition_label)
 {
     ESP_LOGI(TAG_STORAGE, "Unmounting SPIFFS");
 
+    /* Сначала запрещаем новые записи, затем ждём завершения текущей
+     * (мьютекс), и только потом снимаем ФС. Без этого esp_restart()
+     * может оборвать запись в момент переименования/fsync. */
+    s_shutting_down = true;
+
     if (s_lock != NULL)
     {
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -523,6 +530,11 @@ esp_err_t um_storage_deinit(const char *partition_label)
 bool um_storage_is_mounted(void)
 {
     return s_mounted;
+}
+
+void um_storage_shutdown(void)
+{
+    (void)um_storage_deinit(NULL);
 }
 
 void um_storage_lock(void)
@@ -578,15 +590,23 @@ esp_err_t um_storage_write_file(const char *file_path, const char *data)
         ESP_LOGE(TAG_STORAGE, "Invalid data");
         return ESP_FAIL;
     }
-    if (!s_mounted)
+    if (!s_mounted || s_shutting_down)
     {
-        ESP_LOGW(TAG_STORAGE, "write %s skipped: storage is not mounted", file_path);
+        ESP_LOGW(TAG_STORAGE, "write %s skipped: storage is not available", file_path);
         return ESP_ERR_INVALID_STATE;
     }
 
     if (s_lock != NULL)
     {
         xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
+    if (!s_mounted || s_shutting_down)
+    {
+        if (s_lock != NULL)
+        {
+            xSemaphoreGive(s_lock);
+        }
+        return ESP_ERR_INVALID_STATE;
     }
     esp_err_t err = write_file_locked(file_path, data);
     if (s_lock != NULL)
@@ -603,7 +623,7 @@ esp_err_t um_storage_append_file(const char *file_path, const char *data)
         ESP_LOGE(TAG_STORAGE, "Invalid data");
         return ESP_FAIL;
     }
-    if (!s_mounted)
+    if (!s_mounted || s_shutting_down)
     {
         return ESP_ERR_INVALID_STATE;
     }
@@ -638,6 +658,11 @@ esp_err_t um_storage_append_file(const char *file_path, const char *data)
 
 esp_err_t um_storage_delete_file(const char *file_path)
 {
+    if (!s_mounted || s_shutting_down)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     if (s_lock != NULL)
     {
         xSemaphoreTake(s_lock, portMAX_DELAY);

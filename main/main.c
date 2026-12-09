@@ -598,11 +598,12 @@ void shutdown_handler()
     um_opencollectors_all_off();
 #endif
 #if UM_FEATURE_ENABLED(LOG)
-    um_log_flush_sync();
+    /* Остановить приём логов и синхронно сбросить хвост, пока ФС ещё жива. */
+    um_log_shutdown();
 #endif
-    /* Аккуратно размонтируем ФС: esp_restart() не должен оставить
-     * недописанный индекс SPIFFS (reset_reason=3 после reboot). */
-    um_storage_deinit(NULL);
+    /* Запретить новые записи, дождаться текущей и размонтировать SPIFFS:
+     * esp_restart() не должен оборвать переименование/fsync. */
+    um_storage_shutdown();
 }
 
 void app_main(void)

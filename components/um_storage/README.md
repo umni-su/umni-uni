@@ -76,6 +76,7 @@ um_storage_list_files("/spiffs");
 
 um_storage_format(NULL);      /* явный формат, в т.ч. в degraded mode */
 um_storage_deinit(NULL);
+um_storage_shutdown();        /* перед esp_restart(): запрет записей + unmount */
 ```
 
 ## Поведение при ошибках

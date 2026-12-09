@@ -876,7 +876,7 @@ void um_log_stats(uint32_t *total, uint32_t *dropped, uint32_t *write_errors)
 void um_log_flush_sync(void)
 {
 #if UM_FEATURE_ENABLED(LOG)
-    if (!s_initialized || s_file_mutex == NULL)
+    if (s_file_mutex == NULL)
     {
         return;
     }
@@ -919,6 +919,22 @@ void um_log_flush_sync(void)
         um_storage_unlock();
     }
     xSemaphoreGive(s_file_mutex);
+#endif
+}
+
+void um_log_shutdown(void)
+{
+#if UM_FEATURE_ENABLED(LOG)
+    if (!s_initialized)
+    {
+        return;
+    }
+
+    /* 1. Останавливаем приём новых строк (producer). */
+    s_initialized = false;
+    /* 2. Последний синхронный сброс: flush_sync не зависит от s_initialized. */
+    um_log_flush_sync();
+    /* Writer после этого просыпается, видит s_initialized=false и не пишет. */
 #endif
 }
 

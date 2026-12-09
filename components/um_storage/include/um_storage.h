@@ -117,6 +117,12 @@ const char* um_storage_get_base_path(void);
 bool um_storage_is_mounted(void);
 
 /**
+ * @brief Подготовить storage к esp_restart(): запретить новые записи,
+ * дождаться текущей и размонтировать SPIFFS.
+ */
+void um_storage_shutdown(void);
+
+/**
  * @brief Захватить/отпустить глобальный мьютекс storage.
  *
  * Нужен внешним писателям (например, um_log), которые пишут файлы напрямую,
