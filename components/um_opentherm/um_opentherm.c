@@ -21,15 +21,16 @@
 #define ESP_INTR_FLAG_DEFAULT 0
 
 // Тайминги (в миллисекундах)
-#define OT_KEEPALIVE_INTERVAL_MS 200       // Keep-alive каждые 500 мс
+#define OT_KEEPALIVE_INTERVAL_MS 500       // Максимальный интервал между статусами мастера (ID 0)
 #define OT_STATUS_PRINT_INTERVAL_MS 300000 // Полный статус в лог раз в 5 минут
 #define OT_SLAVE_REFRESH_MS 1800000        // Паспорт котла раз в 30 минут
 #define OT_CONFIG_READ_INTERVAL_MS 3600000 // Конфигурация каждый час
 #define OT_CONFIG_RETRY_MS 30000           // Повтор при невалидном ответе через 30 с
-#define OT_MAIN_LOOP_DELAY_MS 300          // Основная задержка цикла
+#define OT_MAIN_LOOP_DELAY_MS 500          // Основная задержка цикла
 #define OT_ERROR_RETRY_DELAY_MS 5000       // Задержка при ошибке
 #define OT_COMMAND_TIMEOUT_MS 100          // Таймаут команды
 #define OT_FAULT_READ_INTERVAL_MS 5000     // Не чаще раза в 5 с читать детали ошибки (ID 5/115)
+#define OT_FAULT_LOG_INTERVAL_MS 300000    // Не чаще раза в 5 минут писать про ложный fault
 #define OT_RESET_COOLDOWN_MS 10000         // Пауза между командами сброса ошибки
 
 static bool communication_established = false;
@@ -95,6 +96,12 @@ static TickType_t last_sensor_read = 0;
 /* Детали ошибки читаются редко: каждый запрос — отдельный обмен по шине. */
 static TickType_t last_fault_read = 0;
 static bool fault_logged = false;
+static TickType_t last_false_fault_log = 0;
+
+/* Время последней отправки статуса мастера (ID 0). Котёл считает связь
+ * потерянной, если статус не приходит несколько секунд, поэтому во время
+ * длинных чтений конфигурации/паспорта вставляем keep-alive. */
+static TickType_t last_status_sent = 0;
 
 // Счетчик ошибок подряд
 static uint8_t consecutive_errors = 0;
@@ -150,6 +157,39 @@ void um_opentherm_event_handler(void *handler_arg, esp_event_base_t base, int32_
 }
 
 /**
+ * @brief Отправить статус мастера (ID 0) и запомнить время отправки.
+ */
+static unsigned long ot_send_status_raw(void)
+{
+    unsigned long response = esp_ot_set_boiler_status(
+        enableCentralHeating,
+        enableHotWater,
+        enableCooling,
+        enableOutsideTemperatureCompensation,
+        enableCentralHeating2);
+    last_status_sent = xTaskGetTickCount();
+    return response;
+}
+
+/**
+ * @brief Отправить статус мастера, если пауза превысила OT_KEEPALIVE_INTERVAL_MS.
+ *
+ * Вызывается между запросами длинных чтений (паспорт, конфигурация, detection),
+ * чтобы ID 0 не пропадал с шины на секунды: иначе котёл фиксирует потерю
+ * связи, хотя обмены продолжаются.
+ */
+static void ot_keepalive(void)
+{
+    if (last_status_sent != 0 &&
+        (xTaskGetTickCount() - last_status_sent) < pdMS_TO_TICKS(OT_KEEPALIVE_INTERVAL_MS))
+    {
+        return;
+    }
+    if (!esp_ot_is_valid_response(ot_send_status_raw()))
+        ESP_LOGD(TAG, "Keep-alive status failed");
+}
+
+/**
  * @brief Чтение конфигурации котла (ID 3, 125, 127).
  *
  * Вызывается после каждого успешного обмена статусом, поэтому конфигурация
@@ -157,29 +197,55 @@ void um_opentherm_event_handler(void *handler_arg, esp_event_base_t base, int32_
  */
 static bool um_ot_read_slave_configuration(void)
 {
-    esp_ot_slave_config_t cfg = esp_ot_get_slave_configuration();
-    taskYIELD();
-    vTaskDelay(pdMS_TO_TICKS(10));
-    float ot_version = esp_ot_get_slave_ot_version();
-    taskYIELD();
-    vTaskDelay(pdMS_TO_TICKS(10));
-    unsigned long product_version = esp_ot_get_slave_product_version();
-    taskYIELD();
-    vTaskDelay(pdMS_TO_TICKS(10));
+    ot_keepalive();
+    unsigned long cfg_response = esp_ot_send_request(
+        esp_ot_build_request(OT_READ_DATA, MSG_ID_S_CONFIG_S_MEMEBER_ID_CODE, 0));
+
+    ot_keepalive();
+    unsigned long ver_response = esp_ot_send_request(
+        esp_ot_build_request(OT_READ_DATA, MSG_ID_OPENTERM_VERSION_SLAVE, 0));
+
+    ot_keepalive();
+    unsigned long product_response = esp_ot_send_request(
+        esp_ot_build_request(OT_READ_DATA, MSG_ID_SLAVE_VERSION, 0));
+
+    bool have_cfg = esp_ot_is_valid_response(cfg_response) &&
+                    esp_ot_get_data_id(cfg_response) == MSG_ID_S_CONFIG_S_MEMEBER_ID_CODE;
+    bool have_ver = esp_ot_is_valid_response(ver_response) &&
+                    esp_ot_get_data_id(ver_response) == MSG_ID_OPENTERM_VERSION_SLAVE;
+    bool have_product = esp_ot_is_valid_response(product_response) &&
+                        esp_ot_get_data_id(product_response) == MSG_ID_SLAVE_VERSION;
 
     /* 0x00000000 — типичный признак неудачного/чужого ответа. */
-    if (product_version == 0)
+    if (!have_product)
     {
-        ESP_LOGW(TAG, "OT slave info invalid: version=%.1f product=0x%08lX",
-                 ot_version, product_version);
+        ESP_LOGW(TAG, "OT slave info invalid: cfg=%d ver=%d product=%d",
+                 (int)have_cfg, (int)have_ver, (int)have_product);
         return false;
     }
 
-    ot_data.slave_config = cfg;
-    ot_data.slave_ot_version = ot_version;
-    ot_data.slave_product_version = product_version;
+    ot_data.slave_product_version = esp_ot_get_uint(product_response);
+    if (have_ver)
+        ot_data.slave_ot_version = esp_ot_get_float(ver_response);
 
-    ESP_LOGI(TAG, "OT slave: ver=%.1f fw=%08lX",
+    if (have_cfg)
+    {
+        uint16_t cfg = esp_ot_get_uint(cfg_response);
+        uint8_t flags = (uint8_t)((cfg & 0xFF00) >> 8);
+        ot_data.slave_config.dhw_present = (flags & (1 << 0)) != 0;
+        ot_data.slave_config.control_type = (flags & (1 << 1)) ? 1 : 0;
+        ot_data.slave_config.cooling_supported = (flags & (1 << 2)) != 0;
+        ot_data.slave_config.dhw_config = (flags & (1 << 3)) != 0;
+        ot_data.slave_config.pump_control_allowed = (flags & (1 << 4)) != 0;
+        ot_data.slave_config.ch2_present = (flags & (1 << 5)) != 0;
+    }
+    else
+    {
+        /* Частичный ответ не должен обнулять уже известную конфигурацию. */
+        ESP_LOGW(TAG, "OT slave config not read, keeping previous flags");
+    }
+
+    ESP_LOGI(TAG, "OT slave: ver=%.1f fw=%04lX",
              ot_data.slave_ot_version, ot_data.slave_product_version);
     ESP_LOGI(TAG, "OT features: ctrl=%s dhw=%s/%s ch2=%s cool=%s pump=%s",
              ot_data.slave_config.control_type == 0 ? "ON/OFF" : "MOD",
@@ -334,7 +400,7 @@ static void um_ot_read_sensors(void)
              ot_data.hot_water_active ? "ON" : "OFF",
              ot_data.flame_on ? "ON" : "OFF",
              ot_data.is_fault ? "YES" : "NO",
-             esp_ot_is_diagnostic(status) ? "YES" : "NO");
+             ot_data.diagnostic ? "YES" : "NO");
     ESP_LOGI(TAG, "Temps: CH=%.1f°C (set=%.0f), Return=%.1f°C (Δ=%.1f), DHW=%.1f°C (set=%.0f), Outside=%.1f°C",
              ot_data.boiler_temperature, targetCHTemp,
              ot_data.return_temperature, ot_data.boiler_temperature - ot_data.return_temperature,
@@ -361,6 +427,7 @@ static bool um_ot_read_min_max(open_therm_message_id_t id, esp_ot_min_max_t *out
 {
     for (int attempt = 0; attempt < 2; attempt++)
     {
+        ot_keepalive();
         unsigned long response = esp_ot_send_request(
             esp_ot_build_request(OT_READ_DATA, id, 0));
 
@@ -394,6 +461,7 @@ static bool um_ot_read_capacity(esp_ot_cap_mod_t *out)
 {
     for (int attempt = 0; attempt < 3; attempt++)
     {
+        ot_keepalive();
         unsigned long response = esp_ot_send_request(
             esp_ot_build_request(OT_READ_DATA, MSG_ID_MAX_CAPACITY_MIN_MOD_LEVEL, 0));
 
@@ -476,20 +544,16 @@ static bool um_ot_read_configuration(void)
  */
 static bool um_ot_send_master_status(void)
 {
-    um_ot_update_state_from_nvs();
-
-    vTaskDelay(pdMS_TO_TICKS(20));
-
-    unsigned long response = esp_ot_set_boiler_status(
-        enableCentralHeating,
-        enableHotWater,
-        enableCooling,
-        enableOutsideTemperatureCompensation,
-        enableCentralHeating2);
+    unsigned long response = ot_send_status_raw();
 
     open_therm_response_status_t resp_status = esp_ot_get_last_response_status();
 
-    if (resp_status == OT_STATUS_SUCCESS && esp_ot_is_valid_response(response))
+    /* Ответ принимаем только на тот же data-id: иначе «опоздавший» кадр
+     * другого обмена (например, ID 56) читается как статус, и его бит 0
+     * даёт ложный fault. */
+    if (resp_status == OT_STATUS_SUCCESS &&
+        esp_ot_is_valid_response(response) &&
+        esp_ot_get_data_id(response) == MSG_ID_STATUS)
     {
         // Связь установлена
         if (!communication_established)
@@ -586,16 +650,67 @@ static bool um_ot_send_dhw_setpoint(float setpoint)
 }
 
 /**
+ * @brief Прочитать ASF-флаги ошибки (ID 5) и OEM-код (ID 115).
+ *
+ * @return true — ответ на ID 5 валиден (даже если флаги нулевые).
+ */
+static bool um_ot_read_asf_flags(esp_ot_asf_flags_t *out)
+{
+    if (!out)
+        return false;
+
+    ot_keepalive();
+    unsigned long response = esp_ot_send_request(
+        esp_ot_build_request(OT_READ_DATA, MSG_ID_ASF_FLAGS, 0));
+
+    if (!esp_ot_is_valid_response(response) ||
+        esp_ot_get_data_id(response) != MSG_ID_ASF_FLAGS)
+    {
+        return false;
+    }
+
+    uint16_t asf = esp_ot_get_uint(response);
+    uint8_t codes = (uint8_t)((asf & 0xFF00) >> 8);
+
+    memset(out, 0, sizeof(*out));
+    out->fault_code = (char)(asf & 0x00FF);
+    out->is_service_request = (codes & (1 << 0)) != 0;
+    out->can_reset = (codes & (1 << 1)) != 0;
+    out->is_low_water_press = (codes & (1 << 2)) != 0;
+    out->is_gas_flame_fault = (codes & (1 << 3)) != 0;
+    out->is_air_press_fault = (codes & (1 << 4)) != 0;
+    out->is_water_over_temp = (codes & (1 << 5)) != 0;
+
+    /* OEM diagnostic (ID 115) — отдельный обмен и есть не у всех котлов:
+     * читаем только когда в ID 5 реально что-то выставлено. */
+    if (asf != 0)
+    {
+        ot_keepalive();
+        unsigned long diag_response = esp_ot_send_request(
+            esp_ot_build_request(OT_READ_DATA, MSG_ID_OEM_DDIAGNOSTIC_CODE, 0));
+        if (esp_ot_is_valid_response(diag_response) &&
+            esp_ot_get_data_id(diag_response) == MSG_ID_OEM_DDIAGNOSTIC_CODE)
+        {
+            out->diag_code = esp_ot_get_uint(diag_response);
+        }
+    }
+    return true;
+}
+
+/**
  * @brief Прочитать детали ошибки (ID 5 и ID 115).
  *
  * Вызывается только из задачи OT и не чаще OT_FAULT_READ_INTERVAL_MS,
- * чтобы не перегружать шину. Бит is_fault берётся из ID 0 и здесь не
- * меняется: ID 5 может быть не реализован котлом.
+ * чтобы не перегружать шину. Бит is_fault берётся из ID 0: если котёл
+ * выставил его, а ASF-флаги нулевые (ID 5 не реализован или ответ битый),
+ * срабатывание считается ложным — это защита, которая была до d7fe120.
  */
 static void um_ot_refresh_faults(bool force)
 {
     if (!ot_data.is_fault)
     {
+        if (fault_logged)
+            ESP_LOGI(TAG, "Fault cleared");
         fault_logged = false;
         return;
     }
@@ -608,15 +723,42 @@ static void um_ot_refresh_faults(bool force)
     }
     last_fault_read = now;
 
-    esp_ot_asf_flags_t flags = esp_ot_get_asf_flags();
+    esp_ot_asf_flags_t flags;
+    if (!um_ot_read_asf_flags(&flags))
+    {
+        /* ID 5 не прочитан: состояние из ID 0 не трогаем. */
+        if (force)
+            ESP_LOGW(TAG, "Fault details unavailable");
+        return;
+    }
+
     ot_data.asf_flags = flags;
     ot_data.fault_code = (uint8_t)flags.fault_code;
+
+    if (flags.fault_code == 0 && flags.diag_code == 0 &&
+        !flags.is_service_request && !flags.can_reset &&
+        !flags.is_low_water_press && !flags.is_gas_flame_fault &&
+        !flags.is_air_press_fault && !flags.is_water_over_temp)
+    {
+        memset(&ot_data.asf_flags, 0, sizeof(ot_data.asf_flags));
+        ot_data.fault_code = 0;
+        ot_data.is_fault = false;
+        fault_logged = false;
+
+        if (last_false_fault_log == 0 ||
+            (now - last_false_fault_log) >= pdMS_TO_TICKS(OT_FAULT_LOG_INTERVAL_MS))
+        {
+            last_false_fault_log = now;
+            ESP_LOGW(TAG, "Fault false-positive (ASF flags are zero), ignored");
+        }
+        return;
+    }
 
     if (fault_logged)
         return;
     fault_logged = true;
 
-    ESP_LOGE(TAG, "Fault: code=%u diag=%u service=%d reset=%d low_press=%d gas=%d air=%d overtemp=%d",
+    ESP_LOGE(TAG, "Fault: code=%u diag=%u svc=%d rst=%d lwp=%d gas=%d air=%d ovt=%d",
              (unsigned)(uint8_t)flags.fault_code, flags.diag_code,
              flags.is_service_request, flags.can_reset,
              flags.is_low_water_press, flags.is_gas_flame_fault,
@@ -874,7 +1016,7 @@ void um_opentherm_control_task_handler(void *pvParameter)
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(1000)); // 1 секунда между циклами
+        vTaskDelay(pdMS_TO_TICKS(OT_MAIN_LOOP_DELAY_MS)); // пауза между циклами
     }
     vTaskDelete(NULL);
 }
@@ -1567,8 +1709,8 @@ esp_err_t um_ot_detect_supported_features(void)
     ESP_LOGD(TAG, "=== Detecting boiler supported features ===");
 
     // Быстрая проверка - есть ли котел?
+    ot_keepalive();
     esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_STATUS, 0));
-    vTaskDelay(pdMS_TO_TICKS(100));
 
     if (!um_ot_response_ok())
     {
@@ -1582,58 +1724,62 @@ esp_err_t um_ot_detect_supported_features(void)
     // ВАЖНО: Используем READ-only запросы, не меняем настройки котла!
 
     // 1. Проверяем модуляцию (ID=17) - ТОЛЬКО ЧТЕНИЕ
+    ot_keepalive();
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_REL_MOD_LEVEL, 0));
-    vTaskDelay(pdMS_TO_TICKS(50));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.modulation = (msg_type != OT_UNKNOWN_DATA_ID);
     ESP_LOGD(TAG, "Modulation read: %s", ot_data.supported.modulation ? "SUPPORTED" : "NOT supported");
 
     // 2. Проверяем поддержку записи макс. модуляции (ID=14) - НЕ ПИШЕМ!
     // Для проверки поддержки используем READ, а не WRITE!
+    ot_keepalive();
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_MAX_REL_MOD_LEVEL_SETTING, 0));
-    vTaskDelay(pdMS_TO_TICKS(50));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.modulation_write = (msg_type != OT_UNKNOWN_DATA_ID && msg_type != OT_DATA_INVALID);
     ESP_LOGD(TAG, "Modulation write: %s", ot_data.supported.modulation_write ? "SUPPORTED" : "NOT supported");
 
     // 3. Проверяем кривую нагрева (ID=58) - ТОЛЬКО ЧТЕНИЕ
+    ot_keepalive();
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_OTC_CURVE_RATIO, 0));
-    vTaskDelay(pdMS_TO_TICKS(50));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.heat_curve = (msg_type != OT_UNKNOWN_DATA_ID);
     ESP_LOGD(TAG, "Heat curve read: %s", ot_data.supported.heat_curve ? "SUPPORTED" : "NOT supported");
 
-    // 4. Проверяем поддержку записи кривой нагрева - ТОЛЬКО ЧТЕНИЕ
-    response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_OTC_CURVE_RATIO, 0));
-    // Поддержка записи определяется наличием bounds
-    esp_ot_min_max_t bounds = esp_ot_get_heat_curve_ul_bounds();
-    ot_data.supported.heat_curve_write = (bounds.min > 0 || bounds.max > 0);
+    // 4. Проверяем поддержку записи кривой нагрева - ТОЛЬКО ЧТЕНИЕ.
+    // Поддержка записи определяется наличием bounds (ID 50).
+    esp_ot_min_max_t bounds;
+    if (um_ot_read_min_max(MSG_ID_OTC_HEAT_CURVE_UL_BOUNDS, &bounds, "curve", false))
+        ot_data.supported.heat_curve_write = (bounds.min > 0 || bounds.max > 0);
     ESP_LOGD(TAG, "Heat curve write: %s", ot_data.supported.heat_curve_write ? "SUPPORTED" : "NOT supported");
 
     // 5. Проверяем уставку DHW (ID=56) - READ не меняет настройки
+    ot_keepalive();
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_TDHW_SET, 0));
-    vTaskDelay(pdMS_TO_TICKS(50));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.dhw_setpoint = ot_data.slave_config.dhw_present &&
                                      (msg_type != OT_UNKNOWN_DATA_ID);
     ESP_LOGD(TAG, "DHW setpoint: %s", ot_data.supported.dhw_setpoint ? "SUPPORTED" : "NOT supported");
 
     // 6. Проверяем датчики (только чтение) - OK
+    ot_keepalive();
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_TOUTSIDE, 0));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.outside_temp = (msg_type != OT_UNKNOWN_DATA_ID);
     ESP_LOGD(TAG, "OTC: %s", ot_data.supported.outside_temp ? "SUPPORTED" : "NOT supported");
 
+    ot_keepalive();
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_TRET, 0));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.return_temp = (msg_type != OT_UNKNOWN_DATA_ID);
     ESP_LOGD(TAG, "Return temperature %s", ot_data.supported.return_temp ? "SUPPORTED" : "NOT supported");
 
+    ot_keepalive();
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_CH_PRESSURE, 0));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.pressure = (msg_type != OT_UNKNOWN_DATA_ID);
     ESP_LOGD(TAG, "Pressure %s", ot_data.supported.pressure ? "SUPPORTED" : "NOT supported");
 
+    ot_keepalive();
     response = esp_ot_send_request(esp_ot_build_request(OT_READ_DATA, MSG_ID_DHW_FLOW_RATE, 0));
     msg_type = esp_ot_get_message_type(response);
     ot_data.supported.flow_rate = (msg_type != OT_UNKNOWN_DATA_ID);
