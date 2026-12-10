@@ -673,7 +673,7 @@ static void add_ot_bounds(cJSON *item, cJSON *ot, const char *field)
     else if (strcmp(field, "dhw_sp") == 0)
         bounds_name = "dhw";
     else if (strcmp(field, "hcr") == 0)
-        bounds_name = "curve";
+        bounds_name = "hcr";
     else if (strcmp(field, "mod") == 0)
     {
         cJSON_AddNumberToObject(item, "min", 0);
