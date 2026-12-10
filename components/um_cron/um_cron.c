@@ -537,6 +537,8 @@ static esp_err_t parse_actions(cJSON *actions, cron_parse_ctx_t *ctx)
         return ESP_ERR_INVALID_ARG;
 
     um_cron_rule_t *rule = ctx->rule;
+    esp_err_t first_err = ESP_OK;
+
     for (cJSON *item = actions->child; item; item = item->next)
     {
         const char *key = item->string;
@@ -554,7 +556,9 @@ static esp_err_t parse_actions(cJSON *actions, cron_parse_ctx_t *ctx)
             {
                 if (!cv->string)
                     continue;
-                add_const_action(ctx, cv->string, cv);
+                esp_err_t err = add_const_action(ctx, cv->string, cv);
+                if (err != ESP_OK && first_err == ESP_OK)
+                    first_err = err;
                 if (rule->action_count >= UM_CRON_MAX_ACTIONS)
                     break;
             }
@@ -576,7 +580,9 @@ static esp_err_t parse_actions(cJSON *actions, cron_parse_ctx_t *ctx)
                              rule->name, ot->string ? ot->string : "?");
                     continue;
                 }
-                add_action(ctx, UM_CAP_OPENTHERM, subtype, kind, ot);
+                esp_err_t err = add_action(ctx, UM_CAP_OPENTHERM, subtype, kind, ot);
+                if (err != ESP_OK && first_err == ESP_OK)
+                    first_err = err;
                 if (rule->action_count >= UM_CRON_MAX_ACTIONS)
                     break;
             }
@@ -591,11 +597,21 @@ static esp_err_t parse_actions(cJSON *actions, cron_parse_ctx_t *ctx)
                 ESP_LOGW(TAG, "Rule %s: unknown action capability %s", rule->name, key);
                 continue;
             }
-            add_action(ctx, cap, subtype, kind, item);
+            esp_err_t err = add_action(ctx, cap, subtype, kind, item);
+            if (err != ESP_OK && first_err == ESP_OK)
+                first_err = err;
         }
         if (rule->action_count >= UM_CRON_MAX_ACTIONS)
             break;
     }
+
+    /* Ошибки разбора действий нельзя проглатывать: иначе PUT вернёт успех,
+     * а правило сохранится без части действий (например, без const).
+     * Выключенная в прошивке capability — не ошибка, такое действие
+     * по-прежнему пропускается с предупреждением. */
+    if (first_err != ESP_OK && first_err != ESP_ERR_NOT_SUPPORTED)
+        return first_err;
+
     return rule->action_count > 0 ? ESP_OK : ESP_ERR_INVALID_ARG;
 }
 
