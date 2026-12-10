@@ -79,20 +79,6 @@ bool initialized = false;
 
 unsigned long status;
 
-static unsigned char task_count = 0;
-static unsigned char task_count_max_to_send_data = 120; // ~30 секунд при цикле 250 мс
-
-// Флаги для отслеживания изменений (keep-alive не требует отдельного флага)
-static bool last_ch_en = false;
-static bool last_dhw_en = false;
-static bool last_otc_en = false;
-static bool last_cooling_en = false;
-static bool last_ch2_en = false;
-static float last_ch_sp = 0;
-static float last_dhw_sp = 0;
-
-static TickType_t last_sensor_read = 0;
-
 /* Детали ошибки читаются редко: каждый запрос — отдельный обмен по шине. */
 static TickType_t last_fault_read = 0;
 static bool fault_logged = false;
@@ -102,31 +88,6 @@ static TickType_t last_false_fault_log = 0;
  * потерянной, если статус не приходит несколько секунд, поэтому во время
  * длинных чтений конфигурации/паспорта вставляем keep-alive. */
 static TickType_t last_status_sent = 0;
-
-// Счетчик ошибок подряд
-static uint8_t consecutive_errors = 0;
-#define MAX_CONSECUTIVE_ERRORS 5
-
-// Флаг первого запуска для чтения конфигурации
-static bool first_run = true;
-
-typedef enum
-{
-    SENSOR_IDLE = 0,
-    SENSOR_BOILER_TEMP,
-    SENSOR_RETURN_TEMP,
-    SENSOR_DHW_TEMP,
-    SENSOR_DHW_SETPOINT,
-    SENSOR_FLOW_RATE,
-    SENSOR_MODULATION,
-    SENSOR_PRESSURE,
-    SENSOR_OUTSIDE_TEMP,
-    SENSOR_CH2_FLOW,
-    SENSOR_PRINT_STATUS,
-    SENSOR_DONE
-} sensor_state_t;
-
-static sensor_state_t sensor_state = SENSOR_BOILER_TEMP;
 
 static void um_ot_print_sensor_status(void)
 {
@@ -259,167 +220,6 @@ static bool um_ot_read_slave_configuration(void)
      * Поддержка ID 56 (DHW setpoint) определяется отдельно в detection. */
     ot_data.supported.ch_setpoint = true;
     return true;
-}
-
-static void um_ot_read_one_sensor(void)
-{
-    if (!communication_established)
-    {
-        sensor_state = SENSOR_BOILER_TEMP;
-        return;
-    }
-
-    switch (sensor_state)
-    {
-    case SENSOR_BOILER_TEMP:
-        ot_data.boiler_temperature = esp_ot_get_boiler_temperature();
-        sensor_state = SENSOR_RETURN_TEMP;
-        break;
-
-    case SENSOR_RETURN_TEMP:
-        ot_data.return_temperature = esp_ot_get_return_temperature();
-        sensor_state = SENSOR_DHW_TEMP;
-        break;
-
-    case SENSOR_DHW_TEMP:
-        if (ot_data.slave_config.dhw_present)
-        {
-            ot_data.dhw_temperature = esp_ot_get_dhw_temperature();
-        }
-        sensor_state = SENSOR_DHW_SETPOINT;
-        break;
-
-    case SENSOR_DHW_SETPOINT:
-        if (ot_data.slave_config.dhw_present)
-        {
-            ot_data.dhw_setpoint = esp_ot_get_dhw_setpoint();
-        }
-        sensor_state = SENSOR_FLOW_RATE;
-        break;
-
-    case SENSOR_FLOW_RATE:
-        if (ot_data.slave_config.dhw_present)
-        {
-            ot_data.flow_rate = esp_ot_get_flow_rate();
-        }
-        sensor_state = SENSOR_MODULATION;
-        break;
-
-    case SENSOR_MODULATION:
-        ot_data.modulation = esp_ot_get_modulation();
-        sensor_state = SENSOR_PRESSURE;
-        break;
-
-    case SENSOR_PRESSURE:
-        ot_data.pressure = esp_ot_get_pressure();
-        sensor_state = SENSOR_OUTSIDE_TEMP;
-        break;
-
-    case SENSOR_OUTSIDE_TEMP:
-        ot_data.outside_temperature = esp_ot_get_outside_temperature();
-        sensor_state = SENSOR_CH2_FLOW;
-        break;
-
-    case SENSOR_CH2_FLOW:
-        if (ot_data.slave_config.ch2_present)
-        {
-            ot_data.flow_rate_ch2 = esp_ot_get_ch2_flow();
-        }
-        sensor_state = SENSOR_PRINT_STATUS;
-        break;
-
-    case SENSOR_PRINT_STATUS:
-        um_ot_print_sensor_status();       // отдельная функция для вывода
-        sensor_state = SENSOR_BOILER_TEMP; // начинаем заново
-        break;
-
-    default:
-        sensor_state = SENSOR_BOILER_TEMP;
-        break;
-    }
-}
-
-/**
- * @brief Периодическое чтение сенсоров (температуры, давление, модуляция)
- */
-static void um_ot_read_sensors(void)
-{
-    // Если связь с котлом не установлена - пропускаем чтение
-    if (!communication_established)
-    {
-        ESP_LOGD(TAG, "Skipping sensor read - no communication");
-        return;
-    }
-
-    // Чтение основных сенсоров с задержками между вызовами
-    ot_data.boiler_temperature = esp_ot_get_boiler_temperature();
-    vTaskDelay(pdMS_TO_TICKS(20)); // Увеличена задержка
-    taskYIELD();
-
-    ot_data.return_temperature = esp_ot_get_return_temperature();
-    vTaskDelay(pdMS_TO_TICKS(20));
-    taskYIELD();
-
-    if (ot_data.slave_config.dhw_present)
-    {
-        ot_data.dhw_temperature = esp_ot_get_dhw_temperature();
-        vTaskDelay(pdMS_TO_TICKS(20));
-        taskYIELD();
-
-        ot_data.dhw_setpoint = esp_ot_get_dhw_setpoint();
-        vTaskDelay(pdMS_TO_TICKS(20));
-        taskYIELD();
-
-        ot_data.flow_rate = esp_ot_get_flow_rate();
-        vTaskDelay(pdMS_TO_TICKS(20));
-        taskYIELD();
-    }
-
-    ot_data.modulation = esp_ot_get_modulation();
-    vTaskDelay(pdMS_TO_TICKS(20));
-    taskYIELD();
-
-    ot_data.pressure = esp_ot_get_pressure();
-    vTaskDelay(pdMS_TO_TICKS(20));
-    taskYIELD();
-
-    ot_data.outside_temperature = esp_ot_get_outside_temperature();
-    vTaskDelay(pdMS_TO_TICKS(20));
-    taskYIELD();
-
-    if (ot_data.slave_config.ch2_present)
-    {
-        ot_data.flow_rate_ch2 = esp_ot_get_ch2_flow();
-        vTaskDelay(pdMS_TO_TICKS(20));
-        taskYIELD();
-    }
-
-    ESP_LOGI(TAG, "=== OPENTHERM STATUS ===");
-    ESP_LOGI(TAG, "Boiler: CH=%s, DHW=%s, Flame=%s, Fault=%s, Diag=%s",
-             ot_data.central_heating_active ? "ON" : "OFF",
-             ot_data.hot_water_active ? "ON" : "OFF",
-             ot_data.flame_on ? "ON" : "OFF",
-             ot_data.is_fault ? "YES" : "NO",
-             ot_data.diagnostic ? "YES" : "NO");
-    ESP_LOGI(TAG, "Temps: CH=%.1f°C (set=%.0f), Return=%.1f°C (Δ=%.1f), DHW=%.1f°C (set=%.0f), Outside=%.1f°C",
-             ot_data.boiler_temperature, targetCHTemp,
-             ot_data.return_temperature, ot_data.boiler_temperature - ot_data.return_temperature,
-             ot_data.dhw_temperature, targetDHWTemp,
-             ot_data.outside_temperature);
-    ESP_LOGI(TAG, "Params: Mod=%.1f%%, Press=%.1f bar, Flow=%.1f l/min",
-             ot_data.modulation, ot_data.pressure, ot_data.flow_rate);
-    ESP_LOGI(TAG, "Config: Type=%s, DHW=%s, Range CH=%d..%d°C, Cap=%dkW, MinMod=%d%%",
-             ot_data.slave_config.control_type == 0 ? "MOD" : "ON/OFF",
-             ot_data.slave_config.dhw_present ? "yes" : "no",
-             ot_data.ch_min_max.min, ot_data.ch_min_max.max,
-             ot_data.cap_mod.kw, ot_data.cap_mod.min_modulation);
-    if (ot_data.is_fault)
-    {
-        ESP_LOGE(TAG, "FAULT: code=%d, diag=%d, service=%d, reset=%d",
-                 ot_data.asf_flags.fault_code, ot_data.asf_flags.diag_code,
-                 ot_data.asf_flags.is_service_request, ot_data.asf_flags.can_reset);
-    }
-    ESP_LOGI(TAG, "========================");
 }
 
 static bool um_ot_read_min_max(open_therm_message_id_t id, esp_ot_min_max_t *out,
@@ -593,60 +393,6 @@ static bool um_ot_send_master_status(void)
 
     comm_fail_count++;
     return false;
-}
-
-/**
- * @brief Отправка уставки CH температуры
- */
-static bool um_ot_send_ch_setpoint(float setpoint)
-{
-    // Проверка bounds
-    if (setpoint < ot_data.ch_min_max.min)
-        setpoint = ot_data.ch_min_max.min;
-    if (setpoint > ot_data.ch_min_max.max)
-        setpoint = ot_data.ch_min_max.max;
-
-    bool result = esp_ot_set_boiler_temperature(setpoint);
-    if (result)
-    {
-        ESP_LOGI(TAG, "CH setpoint sent: %.0f°C", setpoint);
-    }
-    else
-    {
-        ESP_LOGW(TAG, "Failed to send CH setpoint: %.0f°C", setpoint);
-    }
-
-    return result;
-}
-
-/**
- * @brief Отправка уставки DHW температуры
- */
-static bool um_ot_send_dhw_setpoint(float setpoint)
-{
-    if (!ot_data.slave_config.dhw_present)
-    {
-        ESP_LOGD(TAG, "DHW not supported, skipping setpoint");
-        return false;
-    }
-
-    // Проверка bounds
-    if (setpoint < ot_data.dhw_min_max.min)
-        setpoint = ot_data.dhw_min_max.min;
-    if (setpoint > ot_data.dhw_min_max.max)
-        setpoint = ot_data.dhw_min_max.max;
-
-    bool result = esp_ot_set_dhw_setpoint(setpoint);
-    if (result)
-    {
-        ESP_LOGI(TAG, "DHW setpoint sent: %.0f°C", setpoint);
-    }
-    else
-    {
-        ESP_LOGW(TAG, "Failed to send DHW setpoint: %.0f°C", setpoint);
-    }
-
-    return result;
 }
 
 /**
@@ -834,20 +580,9 @@ void um_opentherm_control_task_handler(void *pvParameter)
 
     um_ot_update_state_from_nvs();
 
-    // Инициализация last-значений
-    last_ch_en = enableCentralHeating;
-    last_dhw_en = enableHotWater;
-    last_otc_en = enableOutsideTemperatureCompensation;
-    last_cooling_en = enableCooling;
-    last_ch2_en = enableCentralHeating2;
-    last_ch_sp = targetCHTemp;
-    last_dhw_sp = targetDHWTemp;
-
     // Флаги состояния
     bool config_read_done = false;
     bool slave_read_done = false;
-    bool last_enabled_state = false;
-    TickType_t last_nvs_check_time = xTaskGetTickCount();
     TickType_t last_slave_attempt = 0;
     TickType_t last_slave_success = 0;
     TickType_t last_config_attempt = 0;
@@ -872,10 +607,6 @@ void um_opentherm_control_task_handler(void *pvParameter)
 
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-    int success_count = 0;
-    int fail_count = 0;
-
-    // Добавьте переменную состояния в начало файла
     static int sensor_step = 0;
 
     /* Detection нельзя запускать до появления связи с котлом: иначе все
