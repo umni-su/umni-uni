@@ -399,6 +399,8 @@ esp_err_t um_trust_ws_pairs_list, um_trust_ws_pair_generate, um_trust_ws_pair_co
 
 Запись на диск происходит синхронно при добавлении/удалении peer-а, смене прав и **реальной смене `last_ip`/`last_port`** (при каждом UDP-событии файл не трогается). Запись идёт обычным `fopen("w")`: SPIFFS не поддерживает `rename` поверх существующего файла (`SPIFFS_ERR_CONFLICTING_NAME`), поэтому `.tmp`-схема не применяется. `last_seen_ms` живёт только в RAM. Фоновых таймеров у `um_trust` нет.
 
+`last_ip` — строка до 45 символов (`UM_TRUST_IP_LEN = 46`). При сопряжении адрес берётся из `getpeername()` запроса `POST /api/trust/confirm`. ESP-IDF httpd при `CONFIG_LWIP_IPV6` слушает dual-stack сокет `AF_INET6`, поэтому IPv4-клиент приходит как `::ffff:a.b.c.d`: такой адрес приводится к обычному IPv4, для native IPv6 используется `inet_ntop()`. Раньше проверялся только `AF_INET`, и `last_ip` оставался пустым (`ip=-` в логе), пока peer не пришлёт UDP-событие. При переспаривании `last_seen_ms` теперь не переносится из старой записи, а `created_at_ms` и права сохраняются.
+
 ## Замечания по ESP-IDF v6.0 / mbedTLS 4
 
 В ESP-IDF v6.0 legacy API `mbedtls_md_hmac()` и `mbedtls_ct_memcmp()` скрыты за `MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS`. В `um_trust.c` этот макрос объявлен до подключения заголовков mbedTLS, а constant-time сравнение из `mbedtls/constant_time.h`.
