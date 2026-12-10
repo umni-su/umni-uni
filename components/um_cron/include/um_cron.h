@@ -51,6 +51,25 @@ extern "C"
     char *um_cron_get_config_json(void);
 
     /**
+     * @brief Состояние планировщика для диагностики (/api/systeminfo).
+     *
+     * `last_fire_*` — сведения о последнем срабатывании (локальное время),
+     * `last_error` — esp_err_to_name() последней ошибки применения действий.
+     */
+    typedef struct
+    {
+        uint8_t rule_count;       // загружено правил
+        uint8_t const_ref_count;  // имён констант в таблице ссылок
+        bool ntp_synced;          // задача уже вышла из ожидания NTP
+        int64_t last_fire_unix;   // 0 — ещё не срабатывала
+        char last_fire_local[20]; // "YYYY-MM-DD HH:MM:SS" (локальное время)
+        uint16_t last_fire_actions;
+        char last_error[32];
+    } um_cron_status_t;
+
+    esp_err_t um_cron_get_status(um_cron_status_t *out);
+
+    /**
      * @brief Ссылается ли расписание на константу (для защиты удаления).
      */
     bool um_cron_has_const_ref(const char *name);

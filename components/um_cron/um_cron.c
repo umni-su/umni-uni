@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <math.h>
+#include <stdio.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -38,6 +39,7 @@ static const char *TAG = "cron";
 #define CRON_TASK_STACK 4096
 #define CRON_TASK_PRIORITY 2
 #define CRON_NTP_POLL_MS 2000
+#define CRON_WAIT_LOG_MS 60000 // раз в минуту сообщать, что ждём NTP
 
 #define FLAG_ACTIVE 0x01
 #define FLAG_DOM_ANY 0x02
@@ -98,6 +100,9 @@ static TaskHandle_t s_task = NULL;
 static int64_t s_last_minute = -1;
 static volatile bool s_skip_minute = false;
 static bool s_stack_logged = false;
+
+/* Диагностика последнего срабатывания (защищено s_lock). */
+static um_cron_status_t s_status;
 
 static const char *parse_uint(const char *p, int min, int max, int *out)
 {
@@ -771,12 +776,49 @@ static bool rule_matches(const um_cron_rule_t *rule, const struct tm *tm)
     return date_ok;
 }
 
+static void cron_status_set_error(const char *err)
+{
+    if (!s_lock)
+        return;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) != pdTRUE)
+        return;
+    strlcpy(s_status.last_error, err ? err : "", sizeof(s_status.last_error));
+    xSemaphoreGive(s_lock);
+}
+
+static void cron_status_set_fire(int64_t unix_ts, const struct tm *tm,
+                                 uint16_t actions)
+{
+    if (!s_lock || !tm)
+        return;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) != pdTRUE)
+        return;
+    s_status.last_fire_unix = unix_ts;
+    s_status.last_fire_actions = actions;
+    strftime(s_status.last_fire_local, sizeof(s_status.last_fire_local),
+             "%Y-%m-%d %H:%M:%S", tm);
+    xSemaphoreGive(s_lock);
+}
+
 static void cron_task(void *arg)
 {
     (void)arg;
 
+    /* Ожидание NTP видно в журнале: без него задача просто молчит, и это
+     * выглядит как «cron не работает». */
+    TickType_t wait_started = xTaskGetTickCount();
+    TickType_t last_wait_log = wait_started;
     while (!um_helpers_is_ntp_synced())
+    {
+        TickType_t now_tick = xTaskGetTickCount();
+        if ((now_tick - last_wait_log) >= pdMS_TO_TICKS(CRON_WAIT_LOG_MS))
+        {
+            last_wait_log = now_tick;
+            ESP_LOGW(TAG, "Waiting for NTP sync before scheduling (%d rule(s), %u s)",
+                     s_rule_count, (unsigned)((now_tick - wait_started) / configTICK_RATE_HZ));
+        }
         vTaskDelay(pdMS_TO_TICKS(CRON_NTP_POLL_MS));
+    }
 
     time_t now = time(NULL);
     s_last_minute = (int64_t)(now / 60);
@@ -798,6 +840,15 @@ static void cron_task(void *arg)
         s_skip_minute = false;
         if (minute <= s_last_minute || skip_current)
         {
+            if (skip_current)
+            {
+                struct tm skipped;
+                if (localtime_r(&now, &skipped) != NULL)
+                {
+                    ESP_LOGI(TAG, "Minute %02d:%02d skipped after config reload",
+                             skipped.tm_hour, skipped.tm_min);
+                }
+            }
             s_last_minute = minute;
             continue;
         }
@@ -851,12 +902,33 @@ static void cron_task(void *arg)
 
         if (const_count > 0)
         {
+            cron_status_set_error(NULL);
             esp_err_t err = um_consts_set_values(const_sets, const_count);
             if (err != ESP_OK)
+            {
                 ESP_LOGW(TAG, "Failed to apply %u const(s): %s",
                          (unsigned)const_count, esp_err_to_name(err));
+                cron_status_set_error(esp_err_to_name(err));
+            }
             else
-                ESP_LOGI(TAG, "Applied %u const(s)", (unsigned)const_count);
+            {
+                /* Имена и значения в логе: иначе не понять, что именно
+                 * записалось, а RAM-журнал быстро вытесняется. */
+                char applied[80];
+                size_t off = 0;
+                applied[0] = '\0';
+                for (size_t i = 0; i < const_count && off < sizeof(applied); i++)
+                {
+                    int n = snprintf(applied + off, sizeof(applied) - off,
+                                     "%s%s=%g", i ? " " : "",
+                                     const_sets[i].name, const_sets[i].value);
+                    if (n < 0)
+                        break;
+                    off += (size_t)n;
+                }
+                ESP_LOGI(TAG, "Applied %u const(s): %s",
+                         (unsigned)const_count, applied);
+            }
         }
 
         for (uint8_t i = 0; i < total; i++)
@@ -868,8 +940,11 @@ static void cron_task(void *arg)
         }
 
         if (total > 0)
+        {
             ESP_LOGI(TAG, "Fired %d action(s) at %02d:%02d",
                      total, timeinfo.tm_hour, timeinfo.tm_min);
+            cron_status_set_fire((int64_t)now, &timeinfo, total);
+        }
 
         if (!s_stack_logged)
         {
@@ -1208,6 +1283,25 @@ char *um_cron_get_config_json(void)
     return json;
 }
 
+esp_err_t um_cron_get_status(um_cron_status_t *out)
+{
+    if (!out)
+        return ESP_ERR_INVALID_ARG;
+    if (!s_lock)
+        return ESP_ERR_INVALID_STATE;
+
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(500)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
+    *out = s_status;
+    out->rule_count = s_rule_count;
+    out->const_ref_count = s_ref_count;
+    xSemaphoreGive(s_lock);
+
+    out->ntp_synced = um_helpers_is_ntp_synced();
+    return ESP_OK;
+}
+
 bool um_cron_has_const_ref(const char *name)
 {
     if (!name || !name[0] || !s_lock)
@@ -1265,6 +1359,12 @@ esp_err_t um_cron_set_config(cJSON *root)
 char *um_cron_get_config_json(void)
 {
     return NULL;
+}
+
+esp_err_t um_cron_get_status(um_cron_status_t *out)
+{
+    (void)out;
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
 bool um_cron_has_const_ref(const char *name)

@@ -778,10 +778,38 @@ static esp_err_t um_webserver_delete_log(httpd_req_t *req, cJSON **data)
 
 static esp_err_t get_systeminfo(httpd_req_t *req, cJSON **data)
 {
-    um_helpers_get_systeminfo(data);
+    esp_err_t info_err = um_helpers_get_systeminfo(data);
+    if (info_err != ESP_OK || *data == NULL)
+        return info_err != ESP_OK ? info_err : ESP_ERR_NO_MEM;
+
     bool config_state = false;
     um_dio_get_config_state(&config_state);
     cJSON_AddBoolToObject(*data, "config", config_state == false);
+
+#if UM_FEATURE_ENABLED(CRON)
+    /* Состояние планировщика: видно, загружены ли правила, ждём ли NTP и
+     * когда было последнее срабатывание (RAM-журнал слишком короткий). */
+    um_cron_status_t cron_status;
+    if (um_cron_get_status(&cron_status) == ESP_OK)
+    {
+        cJSON *cron = cJSON_CreateObject();
+        if (cron)
+        {
+            cJSON_AddNumberToObject(cron, "rules", cron_status.rule_count);
+            cJSON_AddNumberToObject(cron, "const_refs", cron_status.const_ref_count);
+            cJSON_AddBoolToObject(cron, "ntp_synced", cron_status.ntp_synced);
+            cJSON_AddNumberToObject(cron, "last_fire_unix", (double)cron_status.last_fire_unix);
+            cJSON_AddStringToObject(cron, "last_fire", cron_status.last_fire_local);
+            cJSON_AddNumberToObject(cron, "last_actions", cron_status.last_fire_actions);
+            if (cron_status.last_error[0])
+                cJSON_AddStringToObject(cron, "last_error", cron_status.last_error);
+            else
+                cJSON_AddNullToObject(cron, "last_error");
+            cJSON_AddItemToObject(*data, "cron", cron);
+        }
+    }
+#endif
+
     return ESP_OK;
 }
 
