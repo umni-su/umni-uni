@@ -41,6 +41,7 @@ typedef enum
     UM_DASH_WIDGET_INPUT,
     UM_DASH_WIDGET_SWITCH,
     UM_DASH_WIDGET_STAT,
+    UM_DASH_WIDGET_PANEL,
 } um_dash_widget_t;
 
 typedef struct
@@ -127,6 +128,8 @@ static const char *widget_to_str(uint8_t widget)
         return "switch";
     case UM_DASH_WIDGET_STAT:
         return "stat";
+    case UM_DASH_WIDGET_PANEL:
+        return "panel";
     case UM_DASH_WIDGET_AUTO:
     default:
         return "auto";
@@ -147,6 +150,8 @@ static bool widget_from_str(const char *s, uint8_t *out)
         *out = UM_DASH_WIDGET_SWITCH;
     else if (strcmp(s, "stat") == 0)
         *out = UM_DASH_WIDGET_STAT;
+    else if (strcmp(s, "panel") == 0)
+        *out = UM_DASH_WIDGET_PANEL;
     else
         return false;
     return true;
@@ -708,6 +713,105 @@ static void add_ot_bounds(cJSON *item, cJSON *ot, const char *field)
 }
 #endif
 
+#if UM_FEATURE_ENABLED(OPENTHERM)
+/**
+ * @brief Поле группы ot:panel: значение из статуса + ro + границы.
+ */
+static void panel_field(cJSON *fields, const char *name, cJSON *ot,
+                        bool ro, const char *unit, const char *bounds_name)
+{
+    if (!fields || !ot || !name)
+        return;
+
+    cJSON *value = cJSON_GetObjectItemCaseSensitive(ot, name);
+    if (!value)
+        return;
+
+    cJSON *copy = cJSON_Duplicate(value, true);
+    if (!copy)
+        return;
+
+    cJSON *field = cJSON_CreateObject();
+    if (!field)
+    {
+        cJSON_Delete(copy);
+        return;
+    }
+
+    cJSON_AddItemToObject(field, "value", copy);
+    cJSON_AddBoolToObject(field, "ro", ro);
+    if (unit)
+        cJSON_AddStringToObject(field, "unit", unit);
+
+    if (bounds_name)
+    {
+        cJSON *bounds = cJSON_GetObjectItemCaseSensitive(ot, "bounds");
+        cJSON *range = bounds ? cJSON_GetObjectItemCaseSensitive(bounds, bounds_name) : NULL;
+        cJSON *min = range ? cJSON_GetObjectItemCaseSensitive(range, "min") : NULL;
+        cJSON *max = range ? cJSON_GetObjectItemCaseSensitive(range, "max") : NULL;
+        if (cJSON_IsNumber(min))
+            cJSON_AddNumberToObject(field, "min", min->valuedouble);
+        if (cJSON_IsNumber(max))
+            cJSON_AddNumberToObject(field, "max", max->valuedouble);
+        if (cJSON_IsNumber(min) && cJSON_IsNumber(max))
+            cJSON_AddNumberToObject(field, "step", 1);
+    }
+
+    cJSON_AddItemToObject(fields, name, field);
+}
+
+/**
+ * @brief Композитная карточка котла: уставки CH/DHW, температура, статус.
+ */
+static cJSON *ot_panel_state_item(cJSON *ot)
+{
+    if (!ot)
+        return error_item("unavailable");
+
+    cJSON *item = cJSON_CreateObject();
+    cJSON *fields = item ? cJSON_AddObjectToObject(item, "fields") : NULL;
+    if (!item || !fields)
+    {
+        cJSON_Delete(item);
+        return NULL;
+    }
+
+    cJSON_AddBoolToObject(item, "ok", true);
+    cJSON_AddStringToObject(item, "kind", "group");
+    cJSON_AddBoolToObject(item, "ro", false);
+
+    panel_field(fields, "ch_sp", ot, false, NULL, "ch");
+    panel_field(fields, "dhw_sp", ot, false, NULL, "dhw");
+    panel_field(fields, "ch_en", ot, false, NULL, NULL);
+    panel_field(fields, "dhw_en", ot, false, NULL, NULL);
+    panel_field(fields, "boiler_temperature", ot, true, "°C", NULL);
+    panel_field(fields, "flame_on", ot, true, NULL, NULL);
+    panel_field(fields, "is_fault", ot, true, NULL, NULL);
+    panel_field(fields, "fault_code", ot, true, NULL, NULL);
+    panel_field(fields, "reset_available", ot, true, NULL, NULL);
+    panel_field(fields, "reset_pending", ot, true, NULL, NULL);
+
+    /* Наличие ГВС живёт в supported_features, а не в корне статуса. */
+    cJSON *supported = cJSON_GetObjectItemCaseSensitive(ot, "supported_features");
+    cJSON *dhw_present = supported
+                             ? cJSON_GetObjectItemCaseSensitive(supported, "dhw_present")
+                             : NULL;
+    if (cJSON_IsBool(dhw_present))
+    {
+        cJSON *field = cJSON_CreateObject();
+        if (field)
+        {
+            cJSON_AddBoolToObject(field, "value", cJSON_IsTrue(dhw_present));
+            cJSON_AddBoolToObject(field, "ro", true);
+            cJSON_AddItemToObject(fields, "dhw_present", field);
+        }
+    }
+
+    return item;
+}
+
+#endif // UM_FEATURE_ENABLED(OPENTHERM)
+
 static cJSON *ot_state_item(const char *src, cJSON *ot)
 {
 #if !UM_FEATURE_ENABLED(OPENTHERM)
@@ -716,6 +820,9 @@ static cJSON *ot_state_item(const char *src, cJSON *ot)
     return error_item("unsupported");
 #else
     const char *field = src + 3;
+    if (strcmp(field, "panel") == 0)
+        return ot_panel_state_item(ot);
+
     if (!ot)
         return error_item("unavailable");
 

@@ -21,12 +21,15 @@ REST /api/dashboard/set    ──►  um_consts_set_value / um_ot_set_*
 - источники карточек:
   - `const:<NAME>` — именованная константа (число или bool);
   - `ot:<field>` — поле статуса OpenTherm (`ch_sp`, `ch_en`, `flame_on`, …);
+  - `ot:panel` — композитная карточка котла: уставки CH/DHW, температура
+    носителя, включение/выключение и сброс ошибки;
 - ширина карточки: `full` (12/12), `two-thirds` (12/8), `three-quarters`
   (12/9), `half` (12/6), `third` (12/4), `quarter` (12/3), `half-xs` (6/6) в
   терминах `cols`/`md` Vuetify;
-- виджет: `auto`, `slider`, `input`, `switch`, `stat`. `auto` разворачивается
-  на клиенте по метаданным (`bool` → переключатель, число с `min`/`max` →
-  слайдер, число без границ → поле ввода).
+- виджет: `auto`, `slider`, `input`, `switch`, `stat`, `panel`. `auto`
+  разворачивается на клиенте по метаданным (`bool` → переключатель, число с
+  `min`/`max` → слайдер, число без границ → поле ввода). `panel` используется
+  только с `ot:panel`.
 
 ## Kconfig
 
@@ -104,13 +107,35 @@ Admin-HMAC). `um_trust_enforce()` по умолчанию запрещает pee
     "const:REMOVED": {"ok": false, "error": "not_found"},
     "ot:ch_sp": {"ok": true, "kind": "number", "value": 55, "min": 20, "max": 80,
                  "step": 1, "ro": false},
-    "ot:boiler_temperature": {"ok": true, "kind": "number", "value": 47.5, "ro": true}
+    "ot:boiler_temperature": {"ok": true, "kind": "number", "value": 47.5, "ro": true},
+    "ot:panel": {
+      "ok": true, "kind": "group", "ro": false,
+      "fields": {
+        "ch_sp": {"value": 55, "min": 20, "max": 80, "step": 1, "ro": false},
+        "dhw_sp": {"value": 50, "min": 35, "max": 60, "step": 1, "ro": false},
+        "ch_en": {"value": true, "ro": false},
+        "dhw_en": {"value": false, "ro": false},
+        "boiler_temperature": {"value": 47.5, "unit": "°C", "ro": true},
+        "flame_on": {"value": true, "ro": true},
+        "dhw_present": {"value": true, "ro": true},
+        "is_fault": {"value": false, "ro": true},
+        "fault_code": {"value": 0, "ro": true},
+        "reset_available": {"value": true, "ro": true},
+        "reset_pending": {"value": false, "ro": true}
+      }
+    }
   }
 }
 ```
 
+`ro: true` — значение только для чтения (клиент не даёт его менять).
 Одинаковые `src` на разных страницах дедуплицируются. Статус OpenTherm
 разбирается один раз и только если в layout есть `ot:`-карточки.
+
+Карточка `ot:panel` — одна плитка с четырьмя элементами: уставка CH, уставка
+DHW (скрывается при `dhw_present: false`), текущая температура носителя и
+переключатели CH/DHW. При `is_fault: true` показывается компактная строка с
+кодом ошибки и кнопкой сброса.
 
 ### Установка значений
 
@@ -136,6 +161,9 @@ POST /api/dashboard/set
 При успехе возвращается полный элемент состояния (как в `GET /state`), поэтому
 клиенту не нужно ждать следующего поллинга. При ошибке — `ok:false` с причиной,
 а прежнее значение карточки сохраняется.
+
+Сброс ошибки котла — существующий `POST /api/opentherm/reset` (только локальный
+администратор). Панель вызывает его отдельно и затем перечитывает состояние.
 
 Валидация диапазонов/типов выполняется модулями-владельцами
 (`um_consts_set_value`, `um_ot_set_*`), дашборд её не дублирует.
