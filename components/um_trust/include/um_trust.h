@@ -20,7 +20,10 @@ extern "C"
 #define UM_TRUST_NAME_MAX 64
 #define UM_TRUST_PERMS_MAX 24
 #define UM_TRUST_PERM_LEN_MAX 24
-#define UM_TRUST_IP_LEN 16
+/* IPv4 ("255.255.255.255", 16) и IPv6 (до 45 символов):
+ * httpd слушает dual-stack сокет AF_INET6, поэтому на IPv4-клиента
+ * getpeername() возвращает v4-mapped адрес. */
+#define UM_TRUST_IP_LEN 46
 #define UM_TRUST_SIG_HEX_LEN (32 * 2 + 1)
 #define UM_TRUST_NONCE_LEN 16
 #define UM_TRUST_TS_WINDOW_MS 60000LL

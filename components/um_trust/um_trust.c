@@ -23,6 +23,7 @@
 #include "mbedtls/md.h"
 #include "mbedtls/constant_time.h"
 #include "lwip/sockets.h"
+#include "lwip/inet.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -769,8 +770,9 @@ static void preserve_existing_meta(um_trust_peer_t *p)
     p->perms_count = old->perms_count;
     strlcpy(p->last_ip, old->last_ip, sizeof(p->last_ip));
     p->last_port = old->last_port;
-    p->last_seen_ms = old->last_seen_ms;
     p->created_at_ms = old->created_at_ms;
+    /* last_seen_ms не переносим: при переспаривании метка «последний раз
+     * видели» должна быть текущей, иначе кэш адреса сразу просрочен. */
 }
 
 esp_err_t um_trust_pair_generate(char *out_str, size_t out_len)
@@ -1139,6 +1141,33 @@ static bool httpd_req_get_peer_ip(httpd_req_t *req, char *ip, size_t ip_len)
         uint8_t *b = (uint8_t *)&a->sin_addr.s_addr;
         snprintf(ip, ip_len, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
         return true;
+    }
+
+    if (addr.ss_family == AF_INET6)
+    {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)&addr;
+        const uint8_t *b = (const uint8_t *)&a6->sin6_addr;
+
+        /* ESP-IDF httpd слушает AF_INET6 dual-stack (CONFIG_LWIP_IPV6),
+         * поэтому IPv4-клиент приходит как ::ffff:a.b.c.d. Без этой ветки
+         * last_ip у пира оставался пустым ("ip=-"). */
+        bool mapped = true;
+        for (int i = 0; i < 10; i++)
+        {
+            if (b[i] != 0)
+            {
+                mapped = false;
+                break;
+            }
+        }
+        if (mapped && b[10] == 0xFF && b[11] == 0xFF)
+        {
+            snprintf(ip, ip_len, "%u.%u.%u.%u", b[12], b[13], b[14], b[15]);
+            return true;
+        }
+
+        if (inet_ntop(AF_INET6, &a6->sin6_addr, ip, (socklen_t)ip_len) != NULL)
+            return true;
     }
     return false;
 }
