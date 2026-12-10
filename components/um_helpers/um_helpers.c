@@ -49,9 +49,27 @@ esp_err_t um_helpers_apply_timezone(void)
     {
         if (timezone)
             free(timezone);
-        setenv("TZ", "UTC0", 1);
+
+        /* Ключа ещё нет: um_nvs_initialize_with_defaults() не вызывается,
+         * а без явного TZ newlib считает время по UTC. Из-за этого cron
+         * срабатывает со сдвигом на часовой пояс (правило "0 20" — в 23:00
+         * по Москве). Применяем и сохраняем документированное значение по
+         * умолчанию, чтобы оно было видно и редактируемо в настройках. */
+        setenv("TZ", UM_NVS_DEFAULT_TIMEZONE, 1);
         tzset();
-        return ESP_ERR_NOT_FOUND;
+
+        esp_err_t save = um_nvs_set_timezone(UM_NVS_DEFAULT_TIMEZONE);
+        if (save != ESP_OK)
+        {
+            ESP_LOGW(TAG, "Timezone is not set, using default %s (save failed: %s)",
+                     UM_NVS_DEFAULT_TIMEZONE, esp_err_to_name(save));
+        }
+        else
+        {
+            ESP_LOGW(TAG, "Timezone is not set, applied default %s",
+                     UM_NVS_DEFAULT_TIMEZONE);
+        }
+        return ESP_OK;
     }
 
     setenv("TZ", timezone, 1);
@@ -81,7 +99,7 @@ void um_helpers_time_init(void)
         esp_sntp_setservername(0, "0.ru.pool.ntp.org");
     }
 
-    esp_sntp_setservername(2, "1.ru.pool.ntp.org");
+    esp_sntp_setservername(1, "1.ru.pool.ntp.org");
     esp_sntp_setservername(2, "2.ru.pool.ntp.org");
 
     esp_sntp_set_time_sync_notification_cb(ntp_sync_callback);
@@ -357,6 +375,38 @@ esp_err_t um_helpers_get_systeminfo(cJSON **data)
     cJSON_AddStringToObject(systeminfo, "device", UMNI_DEVICE);
     cJSON_AddNumberToObject(systeminfo, "uptime", esp_timer_get_time());
     cJSON_AddNumberToObject(systeminfo, "reset_reason", (int)esp_reset_reason());
+
+    /* Время: локальное и UTC, часовой пояс и статус синхронизации по NTP.
+     * Нужно, чтобы сдвиг расписания cron из-за неверного TZ было видно
+     * сразу, без чтения логов. */
+    cJSON *time_obj = cJSON_CreateObject();
+    if (time_obj)
+    {
+        time_t now_ts = time(NULL);
+        struct tm utc_tm;
+        struct tm local_tm;
+        char utc_str[24] = "";
+        char local_str[24] = "";
+
+        if (gmtime_r(&now_ts, &utc_tm) != NULL)
+            strftime(utc_str, sizeof(utc_str), "%Y-%m-%d %H:%M:%S", &utc_tm);
+        if (localtime_r(&now_ts, &local_tm) != NULL)
+            strftime(local_str, sizeof(local_str), "%Y-%m-%d %H:%M:%S", &local_tm);
+
+        char *tz = NULL;
+        if (um_nvs_get_timezone(&tz) != ESP_OK)
+            tz = NULL;
+
+        cJSON_AddNumberToObject(time_obj, "unix", (double)now_ts);
+        cJSON_AddStringToObject(time_obj, "utc", utc_str);
+        cJSON_AddStringToObject(time_obj, "local", local_str);
+        cJSON_AddStringToObject(time_obj, "tz", (tz && tz[0]) ? tz : "");
+        cJSON_AddBoolToObject(time_obj, "time_synced", um_helpers_is_time_synced());
+        cJSON_AddBoolToObject(time_obj, "ntp_synced", um_helpers_is_ntp_synced());
+        cJSON_AddItemToObject(systeminfo, "time", time_obj);
+        if (tz)
+            free(tz);
+    }
 
     char *cap_json = um_capabilities_get_json_array();
     if (cap_json)
