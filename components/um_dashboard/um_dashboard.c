@@ -25,11 +25,13 @@ static const char *TAG = "um_dashboard";
 
 typedef enum
 {
-    UM_DASH_LAYOUT_FULL = 0,  // cols=12 md=12
-    UM_DASH_LAYOUT_HALF,      // cols=12 md=6
-    UM_DASH_LAYOUT_THIRD,     // cols=12 md=4
-    UM_DASH_LAYOUT_QUARTER,   // cols=12 md=3
-    UM_DASH_LAYOUT_HALF_XS,   // cols=6  md=6
+    UM_DASH_LAYOUT_FULL = 0,   // cols=12 md=12
+    UM_DASH_LAYOUT_HALF,       // cols=12 md=6
+    UM_DASH_LAYOUT_THIRD,      // cols=12 md=4
+    UM_DASH_LAYOUT_QUARTER,    // cols=12 md=3
+    UM_DASH_LAYOUT_HALF_XS,    // cols=6  md=6
+    UM_DASH_LAYOUT_TWO_THIRDS, // cols=12 md=8
+    UM_DASH_LAYOUT_THREE_QUARTERS, // cols=12 md=9
 } um_dash_layout_t;
 
 typedef enum
@@ -80,6 +82,10 @@ static const char *layout_to_str(uint8_t layout)
         return "quarter";
     case UM_DASH_LAYOUT_HALF_XS:
         return "half-xs";
+    case UM_DASH_LAYOUT_TWO_THIRDS:
+        return "two-thirds";
+    case UM_DASH_LAYOUT_THREE_QUARTERS:
+        return "three-quarters";
     case UM_DASH_LAYOUT_FULL:
     default:
         return "full";
@@ -100,6 +106,10 @@ static bool layout_from_str(const char *s, uint8_t *out)
         *out = UM_DASH_LAYOUT_QUARTER;
     else if (strcmp(s, "half-xs") == 0)
         *out = UM_DASH_LAYOUT_HALF_XS;
+    else if (strcmp(s, "two-thirds") == 0)
+        *out = UM_DASH_LAYOUT_TWO_THIRDS;
+    else if (strcmp(s, "three-quarters") == 0)
+        *out = UM_DASH_LAYOUT_THREE_QUARTERS;
     else
         return false;
     return true;
@@ -1114,6 +1124,14 @@ esp_err_t um_dashboard_set_items(cJSON *items, cJSON **result)
         return ESP_ERR_NO_MEM;
     }
 
+#if UM_FEATURE_ENABLED(OPENTHERM)
+    /* Статус OT нужен, чтобы вернуть полное состояние изменённых виджетов. */
+    cJSON *ot = NULL;
+    bool ot_parsed = false;
+#else
+    cJSON *ot = NULL;
+#endif
+
     for (int i = 0; i < count; i++)
     {
         cJSON *el = cJSON_GetArrayItem(items, i);
@@ -1153,13 +1171,51 @@ esp_err_t um_dashboard_set_items(cJSON *items, cJSON **result)
 #endif
         }
 
-        cJSON *item = cJSON_CreateObject();
+        cJSON *item = NULL;
+        if (err == ESP_OK)
+        {
+            /* Ниже фронт обновляет состояние карточки; отдаём полный элемент
+             * (value/kind/min/max/unit), иначе он потеряет метаданные и,
+             * например, слайдер превратится в поле ввода. */
+#if UM_FEATURE_ENABLED(OPENTHERM)
+            if (strncmp(src, "ot:", 3) == 0 && !ot_parsed)
+            {
+                ot_parsed = true;
+                char *json = um_ot_get_status_json();
+                if (json)
+                {
+                    ot = cJSON_Parse(json);
+                    free(json);
+                }
+            }
+#endif
+            if (strncmp(src, "const:", 6) == 0)
+                item = const_state_item(src);
+            else
+                item = ot_state_item(src, ot);
+
+            /* Неудачный резолв не должен превращать успешный set в ошибку. */
+            if (item && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "ok")))
+            {
+                cJSON_Delete(item);
+                item = NULL;
+            }
+        }
+
         if (!item)
         {
-            cJSON_Delete(root);
-            return ESP_ERR_NO_MEM;
+            item = cJSON_CreateObject();
+            if (!item)
+            {
+                cJSON_Delete(root);
+#if UM_FEATURE_ENABLED(OPENTHERM)
+                cJSON_Delete(ot);
+#endif
+                return ESP_ERR_NO_MEM;
+            }
+            cJSON_AddBoolToObject(item, "ok", err == ESP_OK);
         }
-        cJSON_AddBoolToObject(item, "ok", err == ESP_OK);
+
         if (err != ESP_OK)
         {
             const char *reason = "failed";
@@ -1174,6 +1230,10 @@ esp_err_t um_dashboard_set_items(cJSON *items, cJSON **result)
         }
         cJSON_AddItemToObject(out, src, item);
     }
+
+#if UM_FEATURE_ENABLED(OPENTHERM)
+    cJSON_Delete(ot);
+#endif
 
     *result = root;
     return ESP_OK;

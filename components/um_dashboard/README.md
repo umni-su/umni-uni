@@ -21,8 +21,9 @@ REST /api/dashboard/set    ──►  um_consts_set_value / um_ot_set_*
 - источники карточек:
   - `const:<NAME>` — именованная константа (число или bool);
   - `ot:<field>` — поле статуса OpenTherm (`ch_sp`, `ch_en`, `flame_on`, …);
-- ширина карточки: `full` (12/12), `half` (12/6), `third` (12/4),
-  `quarter` (12/3), `half-xs` (6/6) в терминах `cols`/`md` Vuetify;
+- ширина карточки: `full` (12/12), `two-thirds` (12/8), `three-quarters`
+  (12/9), `half` (12/6), `third` (12/4), `quarter` (12/3), `half-xs` (6/6) в
+  терминах `cols`/`md` Vuetify;
 - виджет: `auto`, `slider`, `input`, `switch`, `stat`. `auto` разворачивается
   на клиенте по метаданным (`bool` → переключатель, число с `min`/`max` →
   слайдер, число без границ → поле ввода).
@@ -121,14 +122,20 @@ POST /api/dashboard/set
 ]}
 ```
 
-Ответ содержит результат по каждому `src`:
+Ответ содержит состояние по каждому `src`:
 
 ```json
 {"items": {
-  "const:CH_SETPOINT": {"ok": true},
+  "const:CH_SETPOINT": {"ok": true, "kind": "number", "value": 55,
+                        "min": 35, "max": 75, "step": 0.5, "unit": "°C",
+                        "ro": false},
   "ot:ch_en": {"ok": false, "error": "not_ready"}
 }}
 ```
+
+При успехе возвращается полный элемент состояния (как в `GET /state`), поэтому
+клиенту не нужно ждать следующего поллинга. При ошибке — `ok:false` с причиной,
+а прежнее значение карточки сохраняется.
 
 Валидация диапазонов/типов выполняется модулями-владельцами
 (`um_consts_set_value`, `um_ot_set_*`), дашборд её не дублирует.
