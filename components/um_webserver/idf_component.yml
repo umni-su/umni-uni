@@ -63,6 +63,9 @@ dependencies:
   um_consts:
     path: ../um_consts
     version: "*"
+  um_dashboard:
+    path: ../um_dashboard
+    version: "*"
 description: UMNI webserver component
 license: AGPL-3.0-only
 version: 1.0.0

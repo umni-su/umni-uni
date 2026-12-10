@@ -71,6 +71,9 @@ extern "C"
         // Scheduler
         UM_CAP_CRON,
 
+        // Dashboard
+        UM_CAP_DASHBOARD,
+
         UM_CAP_MAX,
         UM_CAP_COUNT = UM_CAP_MAX
     } um_capability_t;

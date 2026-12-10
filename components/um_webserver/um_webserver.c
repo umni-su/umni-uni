@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <stdlib.h>
 #include <sys/param.h>
 #include "esp_log.h"
 #include "esp_err.h"
@@ -26,6 +27,10 @@
 #include "um_sockets.h"
 #include "um_automations.h"
 #include "um_consts.h"
+
+#if UM_FEATURE_ENABLED(DASHBOARD)
+#include "um_dashboard.h"
+#endif
 
 #if UM_FEATURE_ENABLED(CRON)
 #include "um_cron.h"
@@ -1830,6 +1835,190 @@ static esp_err_t um_webserver_delete_consts(httpd_req_t *req, cJSON **output)
 }
 
 /**
+ * @brief Дашборд: layout, значения и действия
+ *
+ * Layout хранится в um_dashboard, значения резолвятся на лету. Все эндпоинты
+ * доступны только локальному админу: um_trust_enforce() по умолчанию
+ * запрещает peer'ам неизвестные маршруты.
+ */
+#if UM_FEATURE_ENABLED(DASHBOARD)
+static bool dashboard_page_id_from_uri(const char *uri, uint8_t *out)
+{
+    if (!uri || !out)
+        return false;
+
+    const char *slash = strrchr(uri, '/');
+    if (!slash || !slash[1])
+        return false;
+
+    char *end = NULL;
+    long value = strtol(slash + 1, &end, 10);
+    if (end == slash + 1 || *end != '\0' || value < 1 || value > 255)
+        return false;
+
+    *out = (uint8_t)value;
+    return true;
+}
+
+/**
+ * @brief GET /api/dashboard - layout всех страниц
+ */
+static esp_err_t um_webserver_get_dashboard(httpd_req_t *req, cJSON **output)
+{
+    (void)req;
+    char *json = um_dashboard_get_json();
+    if (!json)
+        return ESP_ERR_NO_MEM;
+
+    cJSON *root = cJSON_Parse(json);
+    free(json);
+    if (!cJSON_IsObject(root))
+    {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+
+    *output = root;
+    return ESP_OK;
+}
+
+/**
+ * @brief GET /api/dashboard/state - значения всех виджетов
+ */
+static esp_err_t um_webserver_get_dashboard_state(httpd_req_t *req, cJSON **output)
+{
+    (void)req;
+    char *json = um_dashboard_state_json();
+    if (!json)
+        return ESP_ERR_NO_MEM;
+
+    cJSON *root = cJSON_Parse(json);
+    free(json);
+    if (!cJSON_IsObject(root))
+    {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+
+    *output = root;
+    return ESP_OK;
+}
+
+/**
+ * @brief POST /api/dashboard/pages - создать страницу
+ */
+static esp_err_t um_webserver_post_dashboard_page(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+    (void)req;
+    uint8_t id = 0;
+    esp_err_t err = um_dashboard_page_add(input, &id);
+    if (err != ESP_OK)
+        return err;
+
+    cJSON *result = cJSON_CreateObject();
+    if (!result)
+        return ESP_ERR_NO_MEM;
+    cJSON_AddNumberToObject(result, "id", id);
+    cJSON_AddStringToObject(result, "message", "Page added successfully");
+    *output = result;
+    return ESP_OK;
+}
+
+/**
+ * @brief PUT /api/dashboard/pages/{id} - заменить страницу
+ */
+static esp_err_t um_webserver_put_dashboard_page(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+    uint8_t id = 0;
+    if (!dashboard_page_id_from_uri(req->uri, &id))
+        return ESP_ERR_INVALID_ARG;
+
+    esp_err_t err = um_dashboard_page_put(id, input);
+    if (err != ESP_OK)
+        return err;
+
+    *output = cJSON_CreateObject();
+    if (!*output)
+        return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(*output, "message", "Page updated successfully");
+    return ESP_OK;
+}
+
+/**
+ * @brief DELETE /api/dashboard/pages/{id}
+ */
+static esp_err_t um_webserver_delete_dashboard_page(httpd_req_t *req, cJSON **output)
+{
+    uint8_t id = 0;
+    if (!dashboard_page_id_from_uri(req->uri, &id))
+        return ESP_ERR_INVALID_ARG;
+
+    esp_err_t err = um_dashboard_page_delete(id);
+    if (err != ESP_OK)
+        return err;
+
+    *output = cJSON_CreateObject();
+    if (!*output)
+        return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(*output, "message", "Page deleted successfully");
+    return ESP_OK;
+}
+
+/**
+ * @brief PUT /api/dashboard/order - порядок страниц
+ */
+static esp_err_t um_webserver_put_dashboard_order(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+    (void)req;
+    cJSON *ids = cJSON_GetObjectItem(input, "ids");
+    if (!cJSON_IsArray(ids))
+        return ESP_ERR_INVALID_ARG;
+
+    esp_err_t err = um_dashboard_set_order(ids);
+    if (err != ESP_OK)
+        return err;
+
+    *output = cJSON_CreateObject();
+    if (!*output)
+        return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(*output, "message", "Order updated successfully");
+    return ESP_OK;
+}
+
+/**
+ * @brief POST /api/dashboard/set - установить значения виджетов
+ */
+static esp_err_t um_webserver_post_dashboard_set(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+    (void)req;
+    cJSON *items = cJSON_GetObjectItem(input, "items");
+    if (!cJSON_IsArray(items))
+        return ESP_ERR_INVALID_ARG;
+
+    return um_dashboard_set_items(items, output);
+}
+
+/**
+ * @brief POST /api/dashboard/reset - удалить все страницы
+ */
+static esp_err_t um_webserver_post_dashboard_reset(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+    (void)req;
+    (void)input;
+
+    esp_err_t err = um_dashboard_reset();
+    if (err != ESP_OK)
+        return err;
+
+    *output = cJSON_CreateObject();
+    if (!*output)
+        return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(*output, "message", "Dashboard reset successfully");
+    return ESP_OK;
+}
+#endif // UM_FEATURE_ENABLED(DASHBOARD)
+
+/**
  * @brief Обработчик для входа (POST)
  */
 static esp_err_t um_webserver_login_handler(httpd_req_t *req, cJSON *input, cJSON **output)
@@ -3207,6 +3396,17 @@ esp_err_t um_webserver_start(void)
     um_webserver_register_get("/api/consts/*", um_webserver_get_const);
     um_webserver_register_put("/api/consts/*", um_webserver_put_consts);
     um_webserver_register_delete("/api/consts/*", um_webserver_delete_consts);
+
+#if UM_FEATURE_ENABLED(DASHBOARD)
+    um_webserver_register_get("/api/dashboard", um_webserver_get_dashboard);
+    um_webserver_register_get("/api/dashboard/state", um_webserver_get_dashboard_state);
+    um_webserver_register_post("/api/dashboard/pages", um_webserver_post_dashboard_page);
+    um_webserver_register_put("/api/dashboard/pages/*", um_webserver_put_dashboard_page);
+    um_webserver_register_delete("/api/dashboard/pages/*", um_webserver_delete_dashboard_page);
+    um_webserver_register_put("/api/dashboard/order", um_webserver_put_dashboard_order);
+    um_webserver_register_post("/api/dashboard/set", um_webserver_post_dashboard_set);
+    um_webserver_register_post("/api/dashboard/reset", um_webserver_post_dashboard_reset);
+#endif
 
 #if UM_FEATURE_ENABLED(TRUST)
     um_webserver_register_get("/api/trust/pairs", um_trust_ws_pairs_list);

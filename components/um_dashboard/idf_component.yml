@@ -1,0 +1,19 @@
+dependencies:
+  idf:
+    version: '>=6.0'
+  espressif/cjson:
+    version: "*"
+    require: public
+  um_consts:
+    path: ../um_consts
+    version: "*"
+  um_storage:
+    path: ../um_storage
+    version: "*"
+  um_opentherm:
+    path: ../um_opentherm
+    version: "*"
+
+description: UMNI dashboard layout (pages and widgets over consts/OpenTherm)
+license: AGPL-3.0-only
+version: 1.0.0

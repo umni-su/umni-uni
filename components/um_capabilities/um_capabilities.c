@@ -142,6 +142,9 @@ esp_err_t um_capabilities_init(void)
 #if UM_FEATURE_ENABLED(CRON)
     s_enabled_count++;
 #endif
+#if UM_FEATURE_ENABLED(DASHBOARD)
+    s_enabled_count++;
+#endif
 
     if (s_enabled_count == 0)
     {
@@ -450,6 +453,14 @@ esp_err_t um_capabilities_init(void)
     s_enabled_capabilities[index].name = "cron";
     s_enabled_capabilities[index].mask = CAP_MASK(UM_CAP_CRON);
     s_enabled_mask |= CAP_MASK(UM_CAP_CRON);
+    index++;
+#endif
+
+#if UM_FEATURE_ENABLED(DASHBOARD)
+    s_enabled_capabilities[index].cap = UM_CAP_DASHBOARD;
+    s_enabled_capabilities[index].name = "dashboard";
+    s_enabled_capabilities[index].mask = CAP_MASK(UM_CAP_DASHBOARD);
+    s_enabled_mask |= CAP_MASK(UM_CAP_DASHBOARD);
     index++;
 #endif
 

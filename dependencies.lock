@@ -331,6 +331,12 @@ dependencies:
       path: components/um_cron
       type: local
     version: 1.0.0
+  um_dashboard:
+    dependencies: []
+    source:
+      path: components/um_dashboard
+      type: local
+    version: 1.0.0
   um_dio:
     dependencies: []
     source:
@@ -450,6 +456,7 @@ direct_dependencies:
 - um_capabilities
 - um_consts
 - um_cron
+- um_dashboard
 - um_dio
 - um_ethernet
 - um_events
@@ -467,6 +474,6 @@ direct_dependencies:
 - um_trust
 - um_webserver
 - um_wifi
-manifest_hash: a05bba5954ac6bfffc7bd8e2bfcfaf66329d1643cbba6b367eb64e5ca7ee16e5
+manifest_hash: 29e072f9d5734e35d59fce6d49ea6f2e7c3e95b9ec594d642cd9f2ae46c7eb0c
 target: esp32
 version: 3.0.0

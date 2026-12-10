@@ -747,6 +747,37 @@ menu "UMNI Configuration"
     endmenu
 
     # ============================================
+    # Dashboard
+    # ============================================
+    config UM_FEATURE_DASHBOARD
+        bool "Enable Dashboard (um_dashboard)"
+        default n
+        help
+            Пользовательский дашборд: до 4 страниц с карточками-виджетами
+            поверх констант (уставки, флаги) и OpenTherm. Layout хранится в
+            /spiffs/dashboard.json, значения резолвятся на лету и отдаются
+            по REST (/api/dashboard, /api/dashboard/state).
+
+    menu "Dashboard (um_dashboard)"
+        depends on UM_FEATURE_DASHBOARD
+
+        config UM_CFG_DASHBOARD_PAGES_MAX
+            int "Maximum dashboard pages"
+            range 1 4
+            default 4
+            help
+                Максимальное количество страниц дашборда. Каждая страница
+                становится отдельной вкладкой в интерфейсе.
+
+        config UM_CFG_DASHBOARD_CARDS_MAX
+            int "Maximum cards per page"
+            range 1 24
+            default 12
+            help
+                Максимальное количество карточек-виджетов на одной странице.
+    endmenu
+
+    # ============================================
     # Named constants
     # ============================================
     menu "Constants (um_consts)"

@@ -198,6 +198,7 @@ dev-сборка идёт с `-Og` и полным отладочным конф
 | `UM_FEATURE_AI` / `AI1` / `AI2` | y / y / y | n / n / n | — |
 | `UM_FEATURE_AUTOMATIONS` | y | y | y* |
 | `UM_FEATURE_CRON` | y | y | — |
+| `UM_FEATURE_DASHBOARD` | y | y | — |
 | `UM_FEATURE_LOG` | y | y | — |
 
 \* `UM_FEATURE_AUTOMATIONS=y` задаётся в общем `sdkconfig.defaults.esp32`, поэтому
@@ -641,6 +642,7 @@ build/                         артефакты сборки (в git не хр
 | `um_onewire`, `um_opentherm`, `um_rf433` | 1-Wire (DS18x20), OpenTherm, RF433 |
 | `um_automations` | автоматизации |
 | `um_consts` | именованные константы (уставки, режимы, флаги) |
+| `um_dashboard` | пользовательский дашборд: до 4 страниц с карточками поверх констант и OpenTherm (`/api/dashboard*`) |
 | `um_cron`, `um_helpers` | планировщик по расписанию (только после NTP), SNTP, mDNS, время |
 
 Подробности по API — в `README.md` соответствующего компонента.

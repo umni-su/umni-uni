@@ -29,6 +29,10 @@ static heap_trace_record_t s_trace_records[NUM_RECORDS];
 #include "um_automations.h"
 #include "um_consts.h"
 
+#if UM_FEATURE_ENABLED(DASHBOARD)
+#include "um_dashboard.h"
+#endif
+
 #if UM_FEATURE_ENABLED(CRON)
 #include "um_cron.h"
 #endif
@@ -658,6 +662,9 @@ void app_main(void)
 
     /* Константы нужны правилам автоматизаций уже при их загрузке. */
     um_consts_init();
+#if UM_FEATURE_ENABLED(DASHBOARD)
+    um_dashboard_init();
+#endif
 #if UM_FEATURE_ENABLED(LOG)
     um_log_init();
     ESP_LOGI("boot", "UMNI %s, reset reason: %d",
