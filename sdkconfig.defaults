@@ -1,4 +1,4 @@
-CONFIG_UMNI_FW_VERSION="1.0.3"
+CONFIG_UMNI_FW_VERSION="1.0.5"
 CONFIG_LWIP_MAX_SOCKETS=16
 # Heap tracing включать только временно для диагностики: занимает ~19 КБ DRAM.
 # По умолчанию выключен, код в main.c обёрнут в #ifdef CONFIG_HEAP_TRACING_STANDALONE.
