@@ -197,7 +197,8 @@ static void input_monitor_task(void *arg)
                                 .category = UM_CATEGORY_INPUTS,
                                 .capability = (uint8_t)cap,
                                 .serial = NULL,
-                                .value = state};
+                                .value = state,
+                                .use_webhooks = true};
                             um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
                                              &payload,
                                              sizeof(um_event_sensor_payload_t),
@@ -653,7 +654,8 @@ esp_err_t um_dio_set_output(um_do_port_index_t output_idx, um_do_level_t level)
             .category = UM_CATEGORY_OUTPUTS,
             .capability = (uint8_t)cap,
             .serial = NULL,
-            .value = level};
+            .value = level,
+            .use_webhooks = true};
         um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
                          &payload,
                          sizeof(um_event_sensor_payload_t),

@@ -66,6 +66,9 @@ dependencies:
   um_dashboard:
     path: ../um_dashboard
     version: "*"
+  um_webhooks:
+    path: ../um_webhooks
+    version: "*"
 description: UMNI webserver component
 license: AGPL-3.0-only
 version: 1.0.0

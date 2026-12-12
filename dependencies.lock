@@ -427,6 +427,12 @@ dependencies:
       path: components/um_trust
       type: local
     version: 1.0.0
+  um_webhooks:
+    dependencies: []
+    source:
+      path: components/um_webhooks
+      type: local
+    version: 1.0.0
   um_webserver:
     dependencies: []
     source:
@@ -472,8 +478,9 @@ direct_dependencies:
 - um_storage
 - um_store
 - um_trust
+- um_webhooks
 - um_webserver
 - um_wifi
-manifest_hash: 29e072f9d5734e35d59fce6d49ea6f2e7c3e95b9ec594d642cd9f2ae46c7eb0c
+manifest_hash: 7c9dd2ba5237125d6907684fe4147df57c9e6fc54645ecc2d390073f4a6551a5
 target: esp32
 version: 3.0.0

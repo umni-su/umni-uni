@@ -1,119 +1,168 @@
 # UM Webhooks Component
 
-Простой и легкий компонент для работы с вебхуками в ESP-IDF проектах. Поддерживает HTTP и HTTPS протоколы.
+Отправка событий устройства на внешний HTTP-сервис. Поддерживаются HTTP и
+HTTPS, POST с JSON и GET с параметрами в query string.
 
 ## Возможности
 
-- ✅ Поддержка HTTP и HTTPS
-- ✅ HTTPS с проверкой сертификата по корневым CA (публичный CMN-бандл)
-- ✅ Проверка статуса вебхуков (включен/выключен)
-- ✅ Автоматическое получение URL из NVS
-- ✅ Отправка JSON (cJSON или строка)
-- ✅ GET и POST запросы
-- ✅ Минимальное потребление памяти
-- ✅ Подробное логирование
+- ✅ HTTP и HTTPS (проверка цепочки по публичному CMN-бандлу CA)
+- ✅ Неблокирующая отправка: очередь фиксированного размера + фоновая задача
+- ✅ Один повтор при ошибке доставки
+- ✅ Защита по памяти: при нехватке heap событие отбрасывается без abort
+- ✅ Включение/выключение и URL хранятся в NVS
+- ✅ GET и POST, строка или `cJSON`
+- ✅ Валидация URL перед сохранением и отправкой
 
 ## Зависимости
 
-- ESP-IDF v4.4 или выше
+- ESP-IDF 6.0+
 - Компонент `um_nvs` для хранения конфигурации
 - `cJSON` (встроен в ESP-IDF)
+- `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y` (в проекте —
+  `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y`)
 
-## HTTPS и проверка сертификата
+## Настройки
+
+| Ключ NVS | Смысл |
+| --- | --- |
+| `whk` | Вебхуки включены (`1`/`0`) |
+| `whkurl` | Полный URL, включая `http://` или `https://` |
+
+Запись через REST:
+
+```json
+POST /api/settings
+{"setting": "webhook", "values": {"en": true, "url": "https://example.com/hook"}}
+```
+
+Чтение текущих значений: `GET /api/configuration` → поля `webhook_en` и
+`webhook_url`.
+
+URL валидируется: допускаются только `http://` и `https://` с непустым хостом,
+без пробелов, длиной до 1023 байт. Пустая строка удаляет URL из NVS.
+
+## API
+
+Заголовок: `include/um_webhooks.h`.
+
+| Функция | Описание |
+| --- | --- |
+| `esp_err_t um_webhooks_init(void)` | Создать очередь и фоновую задачу (вызывается при старте) |
+| `bool um_webhooks_is_enabled(void)` | Включены ли вебхуки |
+| `char *um_webhooks_get_url(void)` | URL из NVS, освободить `free()` |
+| `bool um_webhooks_validate_url(const char *url)` | Проверка `http(s)://host` |
+| `esp_err_t um_webhooks_post_string(json)` | Поставить POST-строку в очередь (не блокирует) |
+| `esp_err_t um_webhooks_post_json(cJSON *json)` | Поставить POST-объект в очередь |
+| `esp_err_t um_webhooks_send_sync(json, ms)` | Синхронная отправка (тест из REST) |
+| `esp_err_t um_webhooks_get(query)` | GET с параметрами в query string |
+| `..._get_timeout(query, ms)` | GET с явным таймаутом |
+| `..._post_string_timeout(json, ms)` | POST-строка с таймаутом |
+| `..._post_json_timeout(json, ms)` | POST-объект с таймаутом |
+
+```c
+if (um_webhooks_is_enabled()) {
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "event", "device_startup");
+    cJSON_AddNumberToObject(data, "uptime", (double)(esp_timer_get_time() / 1000000));
+    cJSON_AddStringToObject(data, "status", "online");
+
+    um_webhooks_post_json(data);   // вернётся сразу
+    cJSON_Delete(data);
+}
+```
+
+`um_webhooks_post_json()` не освобождает объект — это делает вызывающий.
+`timeout_ms = 0` означает значение по умолчанию (5 с).
+
+## Очередь и память
+
+- Очередь — 16 слотов по 384 байта (≈6 КБ), создаётся один раз при старте.
+- Payload одного события ограничен 383 байтами (типовое событие датчика ~190 Б).
+- Callback'и публикаторов не блокируются сетью: строка копируется в очередь.
+- При переполнении событие отбрасывается (с предупреждением в лог), очередь не
+  растёт.
+- Перед постановкой в очередь и перед TLS-отправкой проверяется свободный heap.
+  Если памяти мало — событие пропускается без abort.
+- HTTP-клиент использует буферы 1024/2048 и не держит keep-alive.
+- При ошибке доставки выполняется один повтор через 1 с.
+
+## Payload
+
+Событие датчика:
+
+```json
+{
+  "device": "umni-c1-a1b2c3",
+  "timestamp": 1730000000000,
+  "event": "sensor_changed",
+  "capability": "onewire",
+  "serial": "28FF64A1B2C3D4E5",
+  "identifier": "28FF64A1B2C3D4E5",
+  "value": 23.5
+}
+```
+
+Особенности:
+
+- `timestamp` — epoch в миллисекундах; если время ещё не синхронизировано по
+  NTP, используется uptime в миллисекундах;
+- `serial` — `null` для датчиков/линий без серийного номера;
+- `identifier` — серийный номер, а при его отсутствии — имя capability;
+- `value` — число (для дискретных входов/выходов `0` или `1`).
+
+Сейчас вебхуки отправляются для: 1-Wire, NTC, AI1/AI2, дискретных входов и
+выходов, OpenCollectors, RF433 и OpenTherm. Событие тестовой отправки содержит
+`"event": "test"`.
+
+## Фильтрация в прошивке
+
+`publish_sensor_data()` в `main/main.c` не ставит в очередь syslog/webhook
+неизменные значения периодических датчиков:
+
+- 1-Wire и NTC — порог **0.1 °C**;
+- AI — порог **41 отсчёт** (~1 % от 12-битного ADC);
+- при отсутствии изменений — heartbeat раз в **5 минут**.
+
+Сбой чтения датчика событий не генерирует. Фильтр стоит на пути в
+`syslog`/`webhook`: шина событий не фильтруется, поэтому `um_automations` и
+peer-синхронизация получают события с прежней частотой.
+
+## Тестовая отправка
+
+```http
+POST /api/webhooks/test
+```
+
+Синхронно отправляет тестовый payload на сохранённый URL и возвращает
+`success: true` только при HTTP 2xx. Эндпоинт защищён обычной авторизацией
+`um_webserver`.
+
+## HTTPS и сертификаты
 
 Для `https://`-URL в конфиг `esp_http_client` подставляется
 `.crt_bundle_attach = esp_crt_bundle_attach`, то есть TLS-соединение проверяется
 по корневым CA из бандла (`CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y`). В проекте выбран
 публичный набор `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN` (см.
-`sdkconfig.defaults.esp32`) — это Let's Encrypt, DigiCert, Sectigo/Comodo,
+`sdkconfig.defaults.esp32`) — Let's Encrypt, DigiCert, Sectigo/Comodo,
 GlobalSign, Google Trust и другие публичные CA.
 
 Следствия:
 
 - вебхуки на обычные публичные сервисы работают;
-- **самоподписные сертификаты и внутренние CA не проходят проверку** — соединение
-  завершится ошибкой TLS (`MBEDTLS_ERR_X509_CERT_VERIFY_FAILED`);
+- **самоподписные сертификаты и внутренние CA не проходят проверку** —
+  соединение завершится ошибкой TLS (`MBEDTLS_ERR_X509_CERT_VERIFY_FAILED`);
 - для внутреннего CA нужен свой сертификат: либо `config.cert_pem` с PEM-строкой,
   либо `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_NONE` +
   `CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE` со своим бандлом.
 
-> `skip_cert_common_name_check` в коде оставлен для совместимости с частью
-> серверов, но подмену сертификата он не разрешает: цепочка всё равно должна
-> сходиться к CA из бандла.
+## Ограничения
 
-## Установка
-
-1. Скопируйте компонент в папку `components/um_webhooks` вашего проекта
-2. Добавьте зависимости в `CMakeLists.txt` проекта:
-
-```cmake
-set(EXTRA_COMPONENT_DIRS components/um_webhooks)
-
-## Использование
-
-```c
-
-Базовый пример
-c
-#include "um_webhooks.h"
-
-void app_main(void)
-{
-    // Проверяем статус
-    if (um_webhooks_is_enabled()) {
-        printf("Webhooks are enabled!\n");
-        
-        // Получаем URL
-        char *url = um_webhooks_get_url();
-        if (url) {
-            printf("Webhook URL: %s\n", url);
-            free(url);
-        }
-    }
-}
-
-// Простой GET
-um_webhooks_get(NULL);
-
-// GET с параметрами
-um_webhooks_get("?status=online&uptime=3600");
-
-// GET с HTTPS
-// URL должен быть сохранен как https://example.com/webhook
-um_webhooks_get("?action=ping");
-
-//Отправка строки напрямую
-um_webhooks_post_string("{\"message\":\"Hello, World!\"}");
-
-Отправка простого уведомления
-c
-// Создаем JSON
-cJSON *data = cJSON_CreateObject();
-cJSON_AddStringToObject(data, "event", "device_startup");
-cJSON_AddNumberToObject(data, "uptime", seconds);
-cJSON_AddStringToObject(data, "status", "online");
-
-// Отправляем
-esp_err_t err = um_webhooks_post_json(data);
-if (err == ESP_OK) {
-    printf("Webhook sent successfully\n");
-}
-
-// Очищаем память
-cJSON_Delete(data);
-
-// Отправка данных сенсора
-void send_sensor_data(float temperature, float humidity)
-{
-    cJSON *data = cJSON_CreateObject();
-    cJSON *sensor = cJSON_CreateObject();
-    
-    cJSON_AddNumberToObject(sensor, "temp", temperature);
-    cJSON_AddNumberToObject(sensor, "hum", humidity);
-    cJSON_AddItemToObject(data, "sensor", sensor);
-    cJSON_AddStringToObject(data, "device_id", "esp32_01");
-    
-    um_webhooks_post_json(data);
-    cJSON_Delete(data);
-}
-```
+- **Один URL.** Нельзя настроить несколько получателей одновременно.
+- **Нет подписи.** В отличие от syslog и `um_trust`, тело вебхука не
+  подписывается; используйте HTTPS и секрет в URL/заголовке на стороне сервера.
+- **Доставка не гарантируется.** Один повтор; при недоступном сервере событие
+  теряется, а не копится в памяти.
+- **TLS требует памяти.** HTTPS-соединение заметно дороже HTTP по heap и времени;
+  при низком heap отправка пропускается.
+- **Самоподписные сертификаты не поддерживаются** без пересборки с другим
+  бандлом.

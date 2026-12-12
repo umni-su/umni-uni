@@ -2,12 +2,112 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include "um_webhooks.h"
+
+#if UM_FEATURE_ENABLED(WEBHOOKS)
+
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
+#include "esp_http_client.h"
 #include "esp_log.h"
-#include <string.h>
+#include "um_nvs.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
 static const char *TAG = "um_webhooks";
+
+/* Очередь фиксированного размера: выделяется один раз при старте и не
+ * фрагментирует heap. 16 * 384 Б ≈ 6 КБ — при переполнении события
+ * отбрасываются, а не копятся в памяти. */
+#define UM_WEBHOOK_QUEUE_LEN 16
+#define UM_WEBHOOK_PAYLOAD_MAX 384
+#define UM_WEBHOOK_DEFAULT_TIMEOUT_MS 5000
+#define UM_WEBHOOK_RETRY_DELAY_MS 1000
+#define UM_WEBHOOK_TASK_STACK 8192
+
+/* Пороговые значения heap: не начинаем отправку/TLS, если памяти мало. */
+#define UM_WEBHOOK_MIN_ENQUEUE_HEAP (24 * 1024)
+#define UM_WEBHOOK_MIN_SEND_HEAP (48 * 1024)
+#define UM_WEBHOOK_MIN_SEND_BLOCK (16 * 1024)
+
+typedef struct
+{
+    char payload[UM_WEBHOOK_PAYLOAD_MAX];
+    int timeout_ms;
+} um_webhook_msg_t;
+
+static QueueHandle_t s_queue = NULL;
+static TaskHandle_t s_task = NULL;
+static uint32_t s_dropped = 0;
+
+static size_t webhook_free_heap(void)
+{
+    return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+static size_t webhook_largest_block(void)
+{
+    return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+/* Логируем только схему и хост: query-строка может содержать секреты. */
+static void webhook_log_target(const char *url, char *out, size_t out_len)
+{
+    if (out == NULL || out_len == 0)
+        return;
+
+    out[0] = '\0';
+    if (url == NULL)
+        return;
+
+    const char *scheme_end = strstr(url, "://");
+    const char *host_start = scheme_end ? scheme_end + 3 : url;
+    size_t scheme_len = scheme_end ? (size_t)(host_start - url) : 0;
+    size_t host_len = strcspn(host_start, "/?#");
+
+    if (scheme_len >= out_len)
+    {
+        out[0] = '\0';
+        return;
+    }
+
+    if (scheme_len + host_len >= out_len)
+        host_len = out_len > scheme_len + 1 ? out_len - scheme_len - 1 : 0;
+
+    if (scheme_len)
+        memcpy(out, url, scheme_len);
+    if (host_len)
+        memcpy(out + scheme_len, host_start, host_len);
+    out[scheme_len + host_len] = '\0';
+}
+
+bool um_webhooks_validate_url(const char *url)
+{
+    if (url == NULL)
+        return false;
+
+    size_t len = strlen(url);
+    if (len == 0 || len >= 1024)
+        return false;
+    if (strpbrk(url, " \t\r\n") != NULL)
+        return false;
+
+    const char *host = NULL;
+    if (strncasecmp(url, "http://", 7) == 0)
+        host = url + 7;
+    else if (strncasecmp(url, "https://", 8) == 0)
+        host = url + 8;
+    else
+        return false;
+
+    if (host[0] == '\0' || host[0] == '/' || host[0] == '?' || host[0] == '#' || host[0] == ':')
+        return false;
+
+    return true;
+}
 
 bool um_webhooks_is_enabled(void)
 {
@@ -16,7 +116,6 @@ bool um_webhooks_is_enabled(void)
 
     if (err != ESP_OK)
     {
-        // ESP_LOGE(TAG, "Failed to get webhooks enabled status: %s", esp_err_to_name(err));
         return false;
     }
 
@@ -30,7 +129,6 @@ char *um_webhooks_get_url(void)
 
     if (err != ESP_OK)
     {
-        // ESP_LOGE(TAG, "Failed to get webhooks URL: %s", esp_err_to_name(err));
         return NULL;
     }
 
@@ -46,23 +144,24 @@ static esp_err_t um_webhooks_send_request(const char *url, const char *method,
         return ESP_ERR_INVALID_ARG;
     }
 
-    bool is_https = (strncmp(url, "https://", 8) == 0);
+    char target[96];
+    webhook_log_target(url, target, sizeof(target));
+
+    bool is_https = (strncasecmp(url, "https://", 8) == 0);
 
     esp_http_client_config_t config = {
         .url = url,
         .method = strcmp(method, "POST") == 0 ? HTTP_METHOD_POST : HTTP_METHOD_GET,
-        .timeout_ms = timeout_ms > 0 ? timeout_ms : 10000, // Использовать переданный таймаут или 10с
-        .buffer_size = 2048,
+        .timeout_ms = timeout_ms > 0 ? timeout_ms : UM_WEBHOOK_DEFAULT_TIMEOUT_MS,
+        .buffer_size = 1024,
         .buffer_size_tx = 2048,
         .skip_cert_common_name_check = true,
         .keep_alive_enable = false,
     };
 
-    // Для HTTPS добавляем настройки TLS
     if (is_https)
     {
-        ESP_LOGI(TAG, "Using HTTPS for URL: %s", url);
-        config.crt_bundle_attach = esp_crt_bundle_attach; // проверка по корневым CA из бандла (CMN)
+        config.crt_bundle_attach = esp_crt_bundle_attach;
         config.transport_type = HTTP_TRANSPORT_OVER_SSL;
     }
 
@@ -74,7 +173,6 @@ static esp_err_t um_webhooks_send_request(const char *url, const char *method,
         return ESP_FAIL;
     }
 
-    // Добавляем заголовки
     esp_http_client_set_header(client, "User-Agent", "ESP32-Webhook/1.0");
     esp_http_client_set_header(client, "Accept", "application/json");
 
@@ -90,65 +188,173 @@ static esp_err_t um_webhooks_send_request(const char *url, const char *method,
     if (err == ESP_OK)
     {
         int status = esp_http_client_get_status_code(client);
-        int64_t content_length = esp_http_client_get_content_length(client);
-
-        ESP_LOGI(TAG, "HTTP %s Status = %d, Content-Length = %lld, URL: %s",
-                 method, status, content_length, url);
 
         if (status < 200 || status >= 300)
         {
-            ESP_LOGW(TAG, "HTTP status not success: %d", status);
-            err = ESP_FAIL;
+            ESP_LOGW(TAG, "HTTP %s %s -> %d", method, target, status);
+            /* 4xx повторять бессмысленно, 5xx/сетевые ошибки — можно. */
+            err = (status >= 400 && status < 500) ? ESP_ERR_INVALID_RESPONSE : ESP_FAIL;
         }
-
-        // Читаем ответ для отладки (опционально)
-        char buffer[256];
-        int read_len = esp_http_client_read(client, buffer, sizeof(buffer) - 1);
-        if (read_len > 0)
+        else
         {
-            buffer[read_len] = '\0';
-            ESP_LOGD(TAG, "Response: %s", buffer);
+            ESP_LOGD(TAG, "HTTP %s %s -> %d", method, target, status);
         }
     }
     else
     {
-        ESP_LOGE(TAG, "HTTP %s failed: %s", method, esp_err_to_name(err));
-        if (is_https)
-        {
-            ESP_LOGE(TAG, "HTTPS connection failed. Check: certificate, network, URL");
-        }
+        ESP_LOGW(TAG, "HTTP %s %s failed: %s", method, target, esp_err_to_name(err));
     }
 
     esp_http_client_cleanup(client);
     return err;
 }
 
+static esp_err_t um_webhooks_enqueue(const char *json_string, int timeout_ms)
+{
+    if (!um_webhooks_is_enabled())
+    {
+        return ESP_OK;
+    }
+
+    if (json_string == NULL)
+    {
+        json_string = "{}";
+    }
+
+    size_t len = strlen(json_string);
+    if (len == 0 || len >= UM_WEBHOOK_PAYLOAD_MAX)
+    {
+        ESP_LOGW(TAG, "Payload size %u is out of range (1..%d), dropping",
+                 (unsigned)len, UM_WEBHOOK_PAYLOAD_MAX - 1);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    size_t free_heap = webhook_free_heap();
+    if (free_heap < UM_WEBHOOK_MIN_ENQUEUE_HEAP)
+    {
+        ESP_LOGW(TAG, "Skip webhook: low heap (%u free), dropping", (unsigned)free_heap);
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (s_queue == NULL)
+    {
+        esp_err_t err = um_webhooks_init();
+        if (err != ESP_OK)
+        {
+            return err;
+        }
+    }
+
+    um_webhook_msg_t msg = {0};
+    memcpy(msg.payload, json_string, len + 1);
+    msg.timeout_ms = timeout_ms;
+
+    if (xQueueSend(s_queue, &msg, 0) != pdTRUE)
+    {
+        s_dropped++;
+        if (s_dropped == 1 || (s_dropped % 10) == 0)
+        {
+            ESP_LOGW(TAG, "Webhook queue full, dropped %u event(s)",
+                     (unsigned)s_dropped);
+        }
+        return ESP_ERR_NO_MEM;
+    }
+
+    return ESP_OK;
+}
+
+static void um_webhooks_worker(void *arg)
+{
+    (void)arg;
+
+    um_webhook_msg_t msg;
+
+    while (xQueueReceive(s_queue, &msg, portMAX_DELAY) == pdTRUE)
+    {
+        if (!um_webhooks_is_enabled())
+        {
+            continue;
+        }
+
+        size_t free_heap = webhook_free_heap();
+        size_t largest_block = webhook_largest_block();
+        if (free_heap < UM_WEBHOOK_MIN_SEND_HEAP || largest_block < UM_WEBHOOK_MIN_SEND_BLOCK)
+        {
+            ESP_LOGW(TAG, "Skip webhook send: low heap (%u free, %u largest)",
+                     (unsigned)free_heap, (unsigned)largest_block);
+            continue;
+        }
+
+        char *url = um_webhooks_get_url();
+        if (url == NULL || !um_webhooks_validate_url(url))
+        {
+            ESP_LOGW(TAG, "No valid webhook URL configured, dropping event");
+            free(url);
+            continue;
+        }
+
+        esp_err_t err = um_webhooks_send_request(url, "POST", msg.payload, msg.timeout_ms);
+
+        if (err != ESP_OK && err != ESP_ERR_INVALID_RESPONSE)
+        {
+            ESP_LOGW(TAG, "Webhook delivery failed (%s), retrying once", esp_err_to_name(err));
+            vTaskDelay(pdMS_TO_TICKS(UM_WEBHOOK_RETRY_DELAY_MS));
+
+            if (um_webhooks_is_enabled() &&
+                webhook_free_heap() >= UM_WEBHOOK_MIN_SEND_HEAP &&
+                webhook_largest_block() >= UM_WEBHOOK_MIN_SEND_BLOCK)
+            {
+                err = um_webhooks_send_request(url, "POST", msg.payload, msg.timeout_ms);
+            }
+        }
+
+        if (err != ESP_OK)
+        {
+            ESP_LOGW(TAG, "Webhook dropped: %s", esp_err_to_name(err));
+        }
+
+        free(url);
+    }
+
+    s_task = NULL;
+    vTaskDelete(NULL);
+}
+
+esp_err_t um_webhooks_init(void)
+{
+    if (s_queue != NULL)
+    {
+        return ESP_OK;
+    }
+
+    s_queue = xQueueCreate(UM_WEBHOOK_QUEUE_LEN, sizeof(um_webhook_msg_t));
+    if (s_queue == NULL)
+    {
+        ESP_LOGE(TAG, "Failed to create webhook queue");
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (xTaskCreate(um_webhooks_worker, "um_webhook", UM_WEBHOOK_TASK_STACK,
+                    NULL, 3, &s_task) != pdPASS)
+    {
+        ESP_LOGE(TAG, "Failed to create webhook task");
+        vQueueDelete(s_queue);
+        s_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    ESP_LOGI(TAG, "Webhook worker started (%d slots)", UM_WEBHOOK_QUEUE_LEN);
+    return ESP_OK;
+}
+
 esp_err_t um_webhooks_post_string(const char *json_string)
 {
-    // Используем таймаут по умолчанию (10 секунд)
     return um_webhooks_post_string_timeout(json_string, 0);
 }
 
 esp_err_t um_webhooks_post_string_timeout(const char *json_string, int timeout_ms)
 {
-    if (!um_webhooks_is_enabled())
-    {
-        // ESP_LOGI(TAG, "Webhooks are disabled, skipping POST");
-        return ESP_OK;
-    }
-
-    char *url = um_webhooks_get_url();
-    if (url == NULL)
-    {
-        ESP_LOGE(TAG, "No webhook URL configured");
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    ESP_LOGI(TAG, "Sending POST to webhook: %s", url);
-    esp_err_t err = um_webhooks_send_request(url, "POST", json_string, timeout_ms);
-
-    free(url);
-    return err;
+    return um_webhooks_enqueue(json_string, timeout_ms);
 }
 
 esp_err_t um_webhooks_post_json(cJSON *json)
@@ -176,17 +382,11 @@ esp_err_t um_webhooks_post_json_timeout(cJSON *json, int timeout_ms)
     return err;
 }
 
-esp_err_t um_webhooks_get(const char *query_string)
-{
-    return um_webhooks_get_timeout(query_string, 0);
-}
-
-esp_err_t um_webhooks_get_timeout(const char *query_string, int timeout_ms)
+esp_err_t um_webhooks_send_sync(const char *json_string, int timeout_ms)
 {
     if (!um_webhooks_is_enabled())
     {
-        ESP_LOGI(TAG, "Webhooks are disabled, skipping GET");
-        return ESP_OK;
+        return ESP_ERR_INVALID_STATE;
     }
 
     char *url = um_webhooks_get_url();
@@ -196,17 +396,59 @@ esp_err_t um_webhooks_get_timeout(const char *query_string, int timeout_ms)
         return ESP_ERR_INVALID_STATE;
     }
 
+    if (!um_webhooks_validate_url(url))
+    {
+        ESP_LOGE(TAG, "Invalid webhook URL");
+        free(url);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t err = um_webhooks_send_request(url, "POST",
+                                             json_string ? json_string : "{}",
+                                             timeout_ms);
+    free(url);
+
+    return err;
+}
+
+esp_err_t um_webhooks_get(const char *query_string)
+{
+    return um_webhooks_get_timeout(query_string, 0);
+}
+
+esp_err_t um_webhooks_get_timeout(const char *query_string, int timeout_ms)
+{
+    if (!um_webhooks_is_enabled())
+    {
+        ESP_LOGD(TAG, "Webhooks are disabled, skipping GET");
+        return ESP_OK;
+    }
+
+    char *url = um_webhooks_get_url();
+    if (url == NULL || !um_webhooks_validate_url(url))
+    {
+        ESP_LOGE(TAG, "No valid webhook URL configured");
+        free(url);
+        return ESP_ERR_INVALID_STATE;
+    }
+
     char *full_url = NULL;
 
-    if (query_string != NULL && strlen(query_string) > 0)
+    const char *query = query_string;
+    while (query != NULL && (*query == '?' || *query == '&'))
     {
-        int url_len = strlen(url) + strlen(query_string) + 1;
+        query++;
+    }
+
+    if (query != NULL && query[0] != '\0')
+    {
+        const char *separator = strchr(url, '?') != NULL ? "&" : "?";
+        size_t url_len = strlen(url) + strlen(separator) + strlen(query) + 1;
         full_url = malloc(url_len);
 
         if (full_url != NULL)
         {
-            strcpy(full_url, url);
-            strcat(full_url, query_string);
+            snprintf(full_url, url_len, "%s%s%s", url, separator, query);
         }
         else
         {
@@ -218,12 +460,18 @@ esp_err_t um_webhooks_get_timeout(const char *query_string, int timeout_ms)
     else
     {
         full_url = strdup(url);
+        if (full_url == NULL)
+        {
+            free(url);
+            return ESP_ERR_NO_MEM;
+        }
     }
 
-    ESP_LOGI(TAG, "Sending GET to webhook: %s", full_url);
     esp_err_t err = um_webhooks_send_request(full_url, "GET", NULL, timeout_ms);
 
     free(url);
     free(full_url);
     return err;
 }
+
+#endif

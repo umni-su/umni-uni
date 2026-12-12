@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include <stdio.h>
+#include <math.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_system.h"
 #include "base_config.h"
@@ -217,6 +219,7 @@ static void publisher_task(void *pvParameters)
 
             cJSON_AddStringToObject(json_data, "device", hostname ? hostname : "umni-uni-unknown");
             cJSON_AddNumberToObject(json_data, "timestamp", um_helpers_get_real_timestamp_ms());
+            cJSON_AddStringToObject(json_data, "event", "sensor_changed");
             cJSON_AddStringToObject(json_data, "capability", item.category);
 
             if (strlen(item.serial) == 0)
@@ -238,7 +241,7 @@ static void publisher_task(void *pvParameters)
 #if UM_FEATURE_ENABLED(WEBHOOKS)
                 if (item.use_webhooks)
                 {
-                    um_webhooks_post_string_timeout(data, 2000);
+                    um_webhooks_post_string(data);
                 }
 #endif
                 free(data);
@@ -250,6 +253,107 @@ static void publisher_task(void *pvParameters)
 }
 
 // Функция публикации (просто отправляет в очередь)
+//
+// Для периодически опрашиваемых датчиков (1-Wire, NTC, AI) не публикуем
+// неизменные значения каждую минуту: только при заметном изменении или
+// heartbeat раз в 5 минут. Фильтр стоит здесь, поэтому затрагивает только
+// syslog/webhooks; шина событий (automations, peer) не меняется.
+#define UM_PUB_FILTER_SLOTS 24
+#define UM_PUB_TEMP_DELTA 0.1
+#define UM_PUB_AI_DELTA 41.0
+#define UM_PUB_HEARTBEAT_MS (5ULL * 60ULL * 1000ULL)
+
+typedef struct
+{
+    um_capability_t cap;
+    char serial[32];
+    double last_value;
+    uint64_t last_sent_ms;
+    bool used;
+} um_pub_filter_entry_t;
+
+static um_pub_filter_entry_t s_pub_filter[UM_PUB_FILTER_SLOTS];
+
+static bool um_pub_should_send(um_capability_t cap, const char *serial, double value)
+{
+    double delta;
+
+    /* 1-Wire без серийного номера нельзя различить по ключу — не фильтруем. */
+    if (cap == UM_CAP_ONEWIRE && (serial == NULL || serial[0] == '\0'))
+    {
+        return true;
+    }
+
+    switch (cap)
+    {
+    case UM_CAP_ONEWIRE:
+    case UM_CAP_NTC1:
+    case UM_CAP_NTC2:
+        delta = UM_PUB_TEMP_DELTA; // °C
+        break;
+    case UM_CAP_AI1:
+    case UM_CAP_AI2:
+        delta = UM_PUB_AI_DELTA; // ~1% от 12-битного ADC
+        break;
+    default:
+        return true; // входы/выходы/OC/OpenTherm/RF433 уже событийные
+    }
+
+    const char *key_serial = serial ? serial : "";
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
+
+    um_pub_filter_entry_t *slot = NULL;
+    um_pub_filter_entry_t *free_slot = NULL;
+
+    for (size_t i = 0; i < UM_PUB_FILTER_SLOTS; i++)
+    {
+        um_pub_filter_entry_t *entry = &s_pub_filter[i];
+
+        if (!entry->used)
+        {
+            if (free_slot == NULL)
+                free_slot = entry;
+            continue;
+        }
+
+        if (entry->cap == cap && strcmp(entry->serial, key_serial) == 0)
+        {
+            slot = entry;
+            break;
+        }
+    }
+
+    if (slot == NULL)
+    {
+        if (free_slot == NULL)
+        {
+            // Таблица заполнена — лучше отправить, чем потерять событие.
+            return true;
+        }
+
+        slot = free_slot;
+        slot->used = true;
+        slot->cap = cap;
+        strncpy(slot->serial, key_serial, sizeof(slot->serial) - 1);
+        slot->serial[sizeof(slot->serial) - 1] = '\0';
+        slot->last_value = value;
+        slot->last_sent_ms = now_ms;
+        return true;
+    }
+
+    bool changed = isnan(value) || isnan(slot->last_value) ||
+                   fabs(value - slot->last_value) >= delta;
+
+    if (!changed && (now_ms - slot->last_sent_ms) < UM_PUB_HEARTBEAT_MS)
+    {
+        return false;
+    }
+
+    slot->last_value = value;
+    slot->last_sent_ms = now_ms;
+    return true;
+}
+
 static void publish_sensor_data(um_capability_t cap, char *category,
                                 const char *serial, double value, bool use_webhooks)
 {
@@ -257,6 +361,13 @@ static void publish_sensor_data(um_capability_t cap, char *category,
         return;
     if (sensor_queue == NULL)
         return;
+
+    if (!um_pub_should_send(cap, serial, value))
+    {
+        ESP_LOGD(TAG, "Skip unchanged %s %s: %.2f",
+                 category, serial ? serial : "-", value);
+        return;
+    }
 
     sensor_queue_item_t item;
     item.cap = cap;
@@ -530,7 +641,8 @@ void um_main_device_handler(void *args)
                 .category = UM_CATEGORY_NTC,
                 .capability = (uint8_t)UM_CAP_NTC1,
                 .serial = NULL,
-                .value = temp1};
+                .value = temp1,
+                .use_webhooks = true};
             um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
                              &ntc1_payload,
                              sizeof(um_event_sensor_payload_t),
@@ -546,7 +658,8 @@ void um_main_device_handler(void *args)
                 .category = UM_CATEGORY_NTC,
                 .capability = (uint8_t)UM_CAP_NTC2,
                 .serial = NULL,
-                .value = temp2};
+                .value = temp2,
+                .use_webhooks = true};
             um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
                              &ntc2_payload,
                              sizeof(um_event_sensor_payload_t),
@@ -562,7 +675,8 @@ void um_main_device_handler(void *args)
                 .category = UM_CATEGORY_AI,
                 .capability = (uint8_t)UM_CAP_AI1,
                 .serial = NULL,
-                .value = adc1};
+                .value = adc1,
+                .use_webhooks = true};
             um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
                              &ai1_payload,
                              sizeof(um_event_sensor_payload_t),
@@ -578,7 +692,8 @@ void um_main_device_handler(void *args)
                 .category = UM_CATEGORY_AI,
                 .capability = (uint8_t)UM_CAP_AI2,
                 .serial = NULL,
-                .value = adc2};
+                .value = adc2,
+                .use_webhooks = true};
             um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
                              &ai2_payload,
                              sizeof(um_event_sensor_payload_t),
@@ -702,6 +817,13 @@ void app_main(void)
 
     // Создаем очередь для сенсоров
     sensor_queue = xQueueCreate(20, sizeof(sensor_queue_item_t));
+
+#if UM_FEATURE_ENABLED(WEBHOOKS)
+    if (um_webhooks_init() != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Failed to initialize webhook worker");
+    }
+#endif
 
     // Создаем отдельную задачу для обработки очереди (СТЕК 8192 вместо 4096)
     xTaskCreate(publisher_task, "sensor_pub", 8192, NULL, 2, &publisher_task_handle);

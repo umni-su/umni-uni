@@ -71,6 +71,10 @@
 #include "um_ntc_config.h"
 #endif
 
+#if UM_FEATURE_ENABLED(WEBHOOKS)
+#include "um_webhooks.h"
+#endif
+
 #if UM_FEATURE_ENABLED(OPENCOLLECTORS)
 #include "um_opencollectors.h"
 #include "um_opencollectors_config.h"
@@ -2037,14 +2041,44 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
 #if UM_FEATURE_ENABLED(WEBHOOKS)
         cJSON *whk_en = cJSON_GetObjectItem(values, "en");
         cJSON *whk_url = cJSON_GetObjectItem(values, "url");
-        if (cJSON_IsBool(whk_en))
-        {
-            um_nvs_set_webhooks_enabled(cJSON_IsTrue(whk_en));
-        }
+
         if (cJSON_IsString(whk_url))
         {
-            um_nvs_set_webhooks_url(whk_url->valuestring);
+            const char *url = whk_url->valuestring;
+            if (url[0] == '\0')
+            {
+                esp_err_t err = um_nvs_set_webhooks_url(NULL);
+                if (err != ESP_OK)
+                {
+                    return err;
+                }
+            }
+            else
+            {
+                if (!um_webhooks_validate_url(url))
+                {
+                    ESP_LOGW(REST_TAG, "Invalid webhook URL rejected");
+                    return ESP_ERR_INVALID_ARG;
+                }
+
+                esp_err_t err = um_nvs_set_webhooks_url(url);
+                if (err != ESP_OK)
+                {
+                    return err;
+                }
+            }
         }
+
+        if (cJSON_IsBool(whk_en))
+        {
+            esp_err_t err = um_nvs_set_webhooks_enabled(cJSON_IsTrue(whk_en));
+            if (err != ESP_OK)
+            {
+                return err;
+            }
+        }
+#else
+        return ESP_ERR_NOT_SUPPORTED;
 #endif
     }
     else if (strcmp(setting->valuestring, "outputs") == 0)
@@ -2342,6 +2376,58 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
     }
     return ESP_OK;
 }
+
+#if UM_FEATURE_ENABLED(WEBHOOKS)
+static esp_err_t um_webserver_post_webhooks_test(httpd_req_t *req, cJSON *input, cJSON **output)
+{
+    (void)req;
+    (void)input;
+
+    cJSON *payload = cJSON_CreateObject();
+    if (!payload)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+
+    char *hostname = NULL;
+    um_helpers_get_hostname(&hostname);
+
+    cJSON_AddStringToObject(payload, "device", hostname ? hostname : "umni-uni-unknown");
+    cJSON_AddNumberToObject(payload, "timestamp", um_helpers_get_real_timestamp_ms());
+    cJSON_AddStringToObject(payload, "event", "test");
+    cJSON_AddStringToObject(payload, "capability", "webhooks");
+    cJSON_AddNullToObject(payload, "serial");
+    cJSON_AddStringToObject(payload, "identifier", "test");
+    cJSON_AddNumberToObject(payload, "value", 1);
+
+    free(hostname);
+
+    char *body = cJSON_PrintUnformatted(payload);
+    cJSON_Delete(payload);
+
+    if (!body)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t err = um_webhooks_send_sync(body, 3000);
+    free(body);
+
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    *output = cJSON_CreateObject();
+    if (!*output)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+
+    cJSON_AddStringToObject(*output, "message", "Test webhook sent successfully");
+    return ESP_OK;
+}
+#endif
 
 /**
  * @brief Обработчик для общих настроек системы (POST)
@@ -3004,6 +3090,21 @@ static esp_err_t um_webserver_get_configuration(httpd_req_t *req, cJSON **output
         cJSON_AddNullToObject(data, "eth_dns");
     }
 
+#if UM_FEATURE_ENABLED(WEBHOOKS)
+    cJSON_AddBoolToObject(data, "webhook_en", um_webhooks_is_enabled());
+
+    char *webhook_url = um_webhooks_get_url();
+    if (webhook_url != NULL)
+    {
+        cJSON_AddStringToObject(data, "webhook_url", webhook_url);
+        free(webhook_url);
+    }
+    else
+    {
+        cJSON_AddNullToObject(data, "webhook_url");
+    }
+#endif
+
     *output = data;
     return ESP_OK;
 }
@@ -3498,6 +3599,9 @@ esp_err_t um_webserver_start(void)
     um_webserver_register_post("/api/opentherm/reset", um_webserver_opentherm_reset_handler);
 #endif
     um_webserver_register_post("/api/settings", um_webserver_save_settings_handler);
+#if UM_FEATURE_ENABLED(WEBHOOKS)
+    um_webserver_register_post("/api/webhooks/test", um_webserver_post_webhooks_test);
+#endif
     um_webserver_register_post("/api/state", um_webserver_state_handler);
     um_webserver_register_post("/api/configuration", um_webserver_configuration_handler);
     um_webserver_register_get("/api/configuration", um_webserver_get_configuration);

@@ -214,7 +214,8 @@ esp_err_t um_opencollectors_set(um_oc_channel_t channel, um_oc_state_t state)
             .category = UM_CATEGORY_OPENCOLLECTORS,
             .capability = UM_CAP_OC1,
             .serial = NULL,
-            .value = state};
+            .value = state,
+            .use_webhooks = true};
         um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
                          &payload,
                          sizeof(um_event_sensor_payload_t),
@@ -258,7 +259,8 @@ esp_err_t um_opencollectors_set(um_oc_channel_t channel, um_oc_state_t state)
             .category = UM_CATEGORY_OPENCOLLECTORS,
             .capability = UM_CAP_OC2,
             .serial = NULL,
-            .value = state};
+            .value = state,
+            .use_webhooks = true};
         um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
                          &payload,
                          sizeof(um_event_sensor_payload_t),

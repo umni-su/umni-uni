@@ -706,3 +706,38 @@ Content-Type: application/json
 `reason`: `ok`, `no_fault`, `remote_reset_disabled`, `failed`. Endpoint
 доступен только локально (Bearer-токен); peer-устройствам он запрещён,
 при этом peer-управление CH/DHW через `/api/settings` продолжает работать.
+
+## Вебхуки
+
+При `CONFIG_UM_FEATURE_WEBHOOKS=y` веб-сервер отдаёт настройки вебхуков в
+`GET /api/configuration`:
+
+```json
+{
+  "webhook_en": true,
+  "webhook_url": "https://example.com/hook"
+}
+```
+
+Сохраняются они через `POST /api/settings` с секцией `webhook`:
+
+```json
+{"setting": "webhook", "values": {"en": true, "url": "https://example.com/hook"}}
+```
+
+URL валидируется (`http://`/`https://`, непустой хост, до 1023 байт); пустая
+строка удаляет URL. Ошибка записи в NVS возвращается как `success: false`.
+
+Тестовая отправка:
+
+```http
+POST /api/webhooks/test
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{}
+```
+
+Ответ `success: true` только при HTTP 2xx от получателя. Подробности формата
+payload и ограничений — в
+[`um_webhooks/README.md`](../um_webhooks/README.md).

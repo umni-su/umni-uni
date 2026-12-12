@@ -55,7 +55,8 @@ um_event_sensor_payload_t create_rf433_payload(uint32_t serial, uint8_t state)
         .capability = UM_CAP_RF433,
         .category = UM_CATEGORY_RF433,
         .serial = serial_str,
-        .value = state};
+        .value = state,
+        .use_webhooks = true};
 
     return payload;
 }
@@ -132,7 +133,8 @@ void um_rf433_receiver_task(void *pvParameter)
                     .category = UM_CATEGORY_RF433,
                     .capability = (uint8_t)UM_CAP_RF433,
                     .serial = serial_str,
-                    .value = state};
+                    .value = state,
+                    .use_webhooks = true};
                 um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
                                  &payload,
                                  sizeof(um_event_sensor_payload_t),

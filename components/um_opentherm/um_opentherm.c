@@ -812,7 +812,7 @@ static void um_ot_publish_enable_state(const char *subtype, bool state)
         .capability = UM_CAP_OPENTHERM,
         .serial = subtype,
         .value = state ? 1.0f : 0.0f,
-        .use_webhooks = false,
+        .use_webhooks = true,
     };
     esp_err_t err = um_event_publish(UMNI_EVENT_SENSOR_CHANGED,
                                      &payload, sizeof(payload), 0);
