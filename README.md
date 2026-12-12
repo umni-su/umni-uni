@@ -10,7 +10,7 @@ Kconfig-опциями `CONFIG_UM_FEATURE_*` / `CONFIG_UM_CFG_*`.
 - Целевой чип: **esp32** (классический ESP32 / ESP32-WROVER, 4 МБ flash)
 - ESP-IDF: **v6.0** (см. [Требования](#требования))
 - Точка входа: [`main/main.c`](main/main.c), Kconfig: [`main/Kconfig.projbuild`](main/Kconfig.projbuild)
-- Версия прошивки: `CONFIG_UMNI_FW_VERSION` (`sdkconfig.defaults`, сейчас `1.0.1`)
+- Версия прошивки: `CONFIG_UMNI_FW_VERSION` (`sdkconfig.defaults`, сейчас `1.5.0`)
 
 ## Содержание
 
@@ -387,7 +387,7 @@ Kconfig является начальным для `um_alarm_set_debounce()`.
 
 ```ini
 # sdkconfig.defaults
-CONFIG_UMNI_FW_VERSION="1.0.1"
+CONFIG_UMNI_FW_VERSION="1.5.0"
 ```
 
 После правки нужен новый `sdkconfig` (`set-target`) или ручная правка
