@@ -3,6 +3,7 @@
 
 #include "um_network.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "um_dio.h"
 #include "um_nvs.h"
 #include "base_config.h"
@@ -22,13 +23,37 @@ uint8_t network_mode = 0;
 um_eth_config_t eth_config;
 um_wifi_config_t wifi_config;
 
+static bool has_valid_ipv4(const char *str)
+{
+    esp_ip4_addr_t addr = {0};
+    return str != NULL && str[0] != '\0' &&
+           esp_netif_str_to_ip4(str, &addr) == ESP_OK && addr.addr != 0;
+}
+
+static void load_hostname_into(char *dst, size_t dst_size)
+{
+    char *hostname = NULL;
+
+    if (dst == NULL || dst_size == 0)
+        return;
+
+    dst[0] = '\0';
+    if (um_nvs_get_hostname(&hostname) == ESP_OK && hostname != NULL)
+    {
+        strlcpy(dst, hostname, dst_size);
+    }
+    free(hostname);
+}
+
 static void load_wifi_sta_config_from_nvs(um_wifi_config_t *config)
 {
     char *ssid = NULL;
     char *password = NULL;
     uint8_t ip_type = 0;
 
-    // Получаем hostname из NVS (он же будет SSID)
+    load_hostname_into(config->hostname, sizeof(config->hostname));
+
+    // Получаем SSID/пароль из NVS
     um_nvs_get_wifi_sta_ssid(&ssid);
     um_nvs_get_wifi_sta_password(&password);
     um_nvs_get_wifi_type(&ip_type);
@@ -50,26 +75,31 @@ static void load_wifi_sta_config_from_nvs(um_wifi_config_t *config)
     strncpy(config->sta.password, password ? password : "", sizeof(config->sta.password) - 1);
     config->sta.password[sizeof(config->sta.password) - 1] = '\0';
 
-    // Настройка IP (без изменений)
+    // Настройка IP
     if (ip_type == UM_NVS_IP_TYPE_STATIC)
     {
-        config->ip_mode = UM_WIFI_IP_STATIC;
-
         char *ip = NULL, *netmask = NULL, *gateway = NULL, *dns = NULL;
         um_nvs_get_wifi_ip(&ip);
         um_nvs_get_wifi_netmask(&netmask);
         um_nvs_get_wifi_gateway(&gateway);
         um_nvs_get_wifi_dns(&dns);
 
-        strncpy(config->ip, ip ? ip : "192.168.1.100", sizeof(config->ip) - 1);
-        strncpy(config->netmask, netmask ? netmask : "255.255.255.0", sizeof(config->netmask) - 1);
-        strncpy(config->gateway, gateway ? gateway : "192.168.1.1", sizeof(config->gateway) - 1);
-        strncpy(config->dns, dns ? dns : "8.8.8.8", sizeof(config->dns) - 1);
-
-        config->ip[sizeof(config->ip) - 1] = '\0';
-        config->netmask[sizeof(config->netmask) - 1] = '\0';
-        config->gateway[sizeof(config->gateway) - 1] = '\0';
-        config->dns[sizeof(config->dns) - 1] = '\0';
+        if (has_valid_ipv4(ip) && has_valid_ipv4(netmask) && has_valid_ipv4(gateway))
+        {
+            config->ip_mode = UM_WIFI_IP_STATIC;
+            strlcpy(config->ip, ip, sizeof(config->ip));
+            strlcpy(config->netmask, netmask, sizeof(config->netmask));
+            strlcpy(config->gateway, gateway, sizeof(config->gateway));
+            if (has_valid_ipv4(dns))
+                strlcpy(config->dns, dns, sizeof(config->dns));
+            else if (dns && dns[0] != '\0')
+                ESP_LOGW(TAG, "Invalid static DNS ignored: %s", dns);
+        }
+        else
+        {
+            ESP_LOGW(TAG, "Incomplete static IP for WiFi STA, falling back to DHCP");
+            config->ip_mode = UM_WIFI_IP_DHCP;
+        }
 
         free(ip);
         free(netmask);
@@ -87,32 +117,39 @@ static void load_wifi_sta_config_from_nvs(um_wifi_config_t *config)
 
 static void load_wifi_ap_config_from_nvs(um_wifi_config_t *config)
 {
-    char *hostname = NULL;
     char *password = NULL;
 
-    // Читаем SSID и пароль для AP (если есть)
-    um_nvs_get_hostname(&hostname); // Используем те же ключи для AP
+    // SSID точки доступа берётся из hostname устройства
+    load_hostname_into(config->hostname, sizeof(config->hostname));
     um_nvs_get_wifi_sta_password(&password);
 
-    if (hostname && strlen(hostname) > 0)
+    if (config->hostname[0] != '\0')
     {
-        strncpy(config->ap.ssid, hostname, sizeof(config->ap.ssid) - 1);
-        strncpy(config->ap.password, password ? password : "", sizeof(config->ap.password) - 1);
+        strlcpy(config->ap.ssid, config->hostname, sizeof(config->ap.ssid));
     }
     else
     {
-        // Дефолтный SSID если не задан
-        strcpy(config->ap.ssid, "UMNI_Config");
-        strcpy(config->ap.password, "");
+        // Дефолтный SSID если hostname не задан
+        strlcpy(config->ap.ssid, "UMNI_Config", sizeof(config->ap.ssid));
     }
 
-    config->ap.ssid[sizeof(config->ap.ssid) - 1] = '\0';
-    config->ap.password[sizeof(config->ap.password) - 1] = '\0';
+    if (password != NULL && strlen(password) >= 8)
+    {
+        strlcpy(config->ap.password, password, sizeof(config->ap.password));
+    }
+    else
+    {
+        if (password != NULL && password[0] != '\0')
+        {
+            ESP_LOGW(TAG, "AP password is shorter than 8 chars, starting open AP");
+        }
+        config->ap.password[0] = '\0';
+    }
+
     config->ap.channel = 6;
     config->ap.max_connections = 4;
     config->ap.hidden = false;
 
-    free(hostname);
     free(password);
 }
 
@@ -122,25 +159,33 @@ static void start_eth_with_nvs_config(void)
     uint8_t eth_type = 0;
     um_nvs_get_eth_type(&eth_type);
 
+    memset(&eth_config, 0, sizeof(eth_config));
+    load_hostname_into(eth_config.hostname, sizeof(eth_config.hostname));
+
     if (eth_type == UM_NVS_IP_TYPE_STATIC)
     {
-        eth_config.mode = UM_ETH_MODE_STATIC;
-
         char *eth_ip = NULL, *eth_netmask = NULL, *eth_gateway = NULL, *eth_dns = NULL;
         um_nvs_get_eth_ip(&eth_ip);
         um_nvs_get_eth_netmask(&eth_netmask);
         um_nvs_get_eth_gateway(&eth_gateway);
         um_nvs_get_eth_dns(&eth_dns);
 
-        strncpy(eth_config.ip, eth_ip ? eth_ip : "0.0.0.0", sizeof(eth_config.ip) - 1);
-        strncpy(eth_config.netmask, eth_netmask ? eth_netmask : "255.255.255.0", sizeof(eth_config.netmask) - 1);
-        strncpy(eth_config.gateway, eth_gateway ? eth_gateway : "0.0.0.0", sizeof(eth_config.gateway) - 1);
-        strncpy(eth_config.dns, eth_dns ? eth_dns : "8.8.8.8", sizeof(eth_config.dns) - 1);
-
-        eth_config.ip[sizeof(eth_config.ip) - 1] = '\0';
-        eth_config.netmask[sizeof(eth_config.netmask) - 1] = '\0';
-        eth_config.gateway[sizeof(eth_config.gateway) - 1] = '\0';
-        eth_config.dns[sizeof(eth_config.dns) - 1] = '\0';
+        if (has_valid_ipv4(eth_ip) && has_valid_ipv4(eth_netmask) && has_valid_ipv4(eth_gateway))
+        {
+            eth_config.mode = UM_ETH_MODE_STATIC;
+            strlcpy(eth_config.ip, eth_ip, sizeof(eth_config.ip));
+            strlcpy(eth_config.netmask, eth_netmask, sizeof(eth_config.netmask));
+            strlcpy(eth_config.gateway, eth_gateway, sizeof(eth_config.gateway));
+            if (has_valid_ipv4(eth_dns))
+                strlcpy(eth_config.dns, eth_dns, sizeof(eth_config.dns));
+            else if (eth_dns && eth_dns[0] != '\0')
+                ESP_LOGW(TAG, "Invalid static DNS ignored: %s", eth_dns);
+        }
+        else
+        {
+            ESP_LOGW(TAG, "Incomplete static IP for Ethernet, falling back to DHCP");
+            eth_config.mode = UM_ETH_MODE_DHCP;
+        }
 
         free(eth_ip);
         free(eth_netmask);
@@ -187,30 +232,24 @@ esp_err_t um_network_init(void)
 #if UM_FEATURE_ENABLED(WIFI)
         // Запускаем WiFi AP для конфигурации
         memset(&wifi_config, 0, sizeof(wifi_config));
-        wifi_config.mode = UM_WIFI_MODE_AP; // Меняем на AP!
-        wifi_config.ip_mode = UM_WIFI_IP_STATIC;
-        strcpy(wifi_config.ip, "192.168.4.1");
-        strcpy(wifi_config.netmask, "255.255.255.0");
-        strcpy(wifi_config.gateway, "192.168.4.1");
-        strcpy(wifi_config.dns, "8.8.8.8");
+        wifi_config.mode = UM_WIFI_MODE_AP;
+        // AP всегда работает на 192.168.4.1 (адрес задаёт esp_netif по умолчанию),
+        // поэтому статические поля ip/netmask/gateway здесь не используются.
 
-        // Загружаем SSID/пароль из hostname для AP
-        char *hostname = NULL;
-        um_nvs_get_hostname(&hostname);
-        if (hostname && strlen(hostname) > 0)
+        // SSID точки доступа берётся из hostname устройства
+        load_hostname_into(wifi_config.hostname, sizeof(wifi_config.hostname));
+        if (wifi_config.hostname[0] != '\0')
         {
-            strcpy(wifi_config.ap.ssid, hostname);
+            strlcpy(wifi_config.ap.ssid, wifi_config.hostname, sizeof(wifi_config.ap.ssid));
         }
         else
         {
-            strcpy(wifi_config.ap.ssid, "UMNI_Config");
+            strlcpy(wifi_config.ap.ssid, "UMNI_Config", sizeof(wifi_config.ap.ssid));
         }
-        strcpy(wifi_config.ap.password, ""); // Без пароля для простоты
+        wifi_config.ap.password[0] = '\0'; // Без пароля для простоты
         wifi_config.ap.channel = 6;
         wifi_config.ap.max_connections = 4;
         wifi_config.ap.hidden = false;
-
-        free(hostname);
 
         um_wifi_init(&wifi_config);
         ESP_LOGI(TAG, "WiFi AP started on 192.168.4.1 with SSID: %s", wifi_config.ap.ssid);
@@ -240,7 +279,6 @@ esp_err_t um_network_init(void)
 #if UM_FEATURE_ENABLED(WIFI)
         memset(&wifi_config, 0, sizeof(wifi_config));
         wifi_config.mode = UM_WIFI_MODE_AP;
-        wifi_config.ip_mode = UM_WIFI_IP_DHCP;
 
         load_wifi_ap_config_from_nvs(&wifi_config);
 
@@ -259,7 +297,7 @@ esp_err_t um_network_init(void)
         load_wifi_sta_config_from_nvs(&wifi_config);
 
         um_wifi_init(&wifi_config);
-        ESP_LOGI(TAG, "WiFi STA started, connecting to: %s with password %s", wifi_config.sta.ssid, wifi_config.sta.password);
+        ESP_LOGI(TAG, "WiFi STA started, connecting to: %s", wifi_config.sta.ssid);
 #endif
         break;
     }
@@ -284,10 +322,10 @@ esp_err_t um_network_stop(void)
     if (!config_state)
     {
 #if UM_FEATURE_ENABLED(ETHERNET)
-        // TODO: добавить um_ethernet_stop() если нужен
+        um_ethernet_stop();
 #endif
 #if UM_FEATURE_ENABLED(WIFI)
-        um_wifi_reinit(NULL); // Переинициализация с NULL остановит WiFi
+        um_wifi_init(NULL);
 #endif
         return ESP_OK;
     }
@@ -298,7 +336,7 @@ esp_err_t um_network_stop(void)
     case UM_NVS_NETWORK_MODE_ETH:
     {
 #if UM_FEATURE_ENABLED(ETHERNET)
-        // TODO: добавить um_ethernet_stop() если нужен
+        um_ethernet_stop();
 #endif
         break;
     }
@@ -306,7 +344,7 @@ esp_err_t um_network_stop(void)
     case UM_NVS_NETWORK_MODE_WIFI_STA:
     {
 #if UM_FEATURE_ENABLED(WIFI)
-        um_wifi_reinit(NULL);
+        um_wifi_init(NULL);
 #endif
         break;
     }

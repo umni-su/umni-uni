@@ -54,6 +54,7 @@ extern "C"
     {
         um_wifi_mode_t mode;
         um_wifi_ip_mode_t ip_mode;
+        char hostname[33];
         char ip[16];
         char netmask[16];
         char gateway[16];

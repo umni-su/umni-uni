@@ -78,12 +78,13 @@ static void wifi_event_ap_stadisconnected_handler(void *arg, esp_event_base_t ev
     if (event_data == NULL)
     {
         ESP_LOGD(TAG, "AP station disconnected event with NULL data");
-        um_event_publish(UMNI_EVENT_WIFI_DISCONNECTED, NULL, sizeof(NULL), portMAX_DELAY);
+        um_event_publish(UMNI_EVENT_WIFI_DISCONNECTED, NULL, 0, portMAX_DELAY);
         return;
     }
 
     wifi_event_ap_stadisconnected_t *event = (wifi_event_ap_stadisconnected_t *)event_data;
     ESP_LOGI(TAG, "Station " MACSTR_UM " left", MAC2STR_UM(event->mac));
+    um_event_publish(UMNI_EVENT_WIFI_DISCONNECTED, NULL, 0, portMAX_DELAY);
 }
 
 static void ip_event_got_ip_handler(void *arg, esp_event_base_t event_base,
@@ -121,17 +122,95 @@ static void ip_event_ap_staipassigned_handler(void *arg, esp_event_base_t event_
     ESP_LOGI(TAG, "AP assigned IP to station");
 }
 
-static void apply_static_ip(esp_netif_t *netif, const char *ip, const char *netmask, const char *gateway)
+static bool parse_ipv4(const char *str, esp_ip4_addr_t *out)
 {
-    esp_netif_ip_info_t ip_info;
-    ip_info.ip.addr = inet_addr(ip);
-    ip_info.netmask.addr = inet_addr(netmask);
-    ip_info.gw.addr = inet_addr(gateway);
+    if (str == NULL || str[0] == '\0' || out == NULL)
+        return false;
 
-    esp_netif_dhcpc_stop(netif);
-    esp_netif_set_ip_info(netif, &ip_info);
+    return esp_netif_str_to_ip4(str, out) == ESP_OK && out->addr != 0;
+}
 
-    ESP_LOGI(TAG, "Static IP configured: %s", ip);
+static void apply_hostname(esp_netif_t *netif, const char *hostname)
+{
+    if (netif == NULL || hostname == NULL || hostname[0] == '\0')
+        return;
+
+    esp_err_t err = esp_netif_set_hostname(netif, hostname);
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "Failed to set hostname %s: %s", hostname, esp_err_to_name(err));
+    }
+    else
+    {
+        ESP_LOGI(TAG, "Hostname set: %s", hostname);
+    }
+}
+
+static esp_err_t apply_static_ip(esp_netif_t *netif, const char *ip, const char *netmask,
+                                 const char *gateway, const char *dns)
+{
+    esp_ip4_addr_t ip4 = {0};
+    esp_ip4_addr_t mask4 = {0};
+    esp_ip4_addr_t gw4 = {0};
+
+    if (!parse_ipv4(ip, &ip4) || !parse_ipv4(netmask, &mask4) || !parse_ipv4(gateway, &gw4))
+    {
+        ESP_LOGE(TAG, "Invalid static IPv4 config: ip=%s netmask=%s gateway=%s",
+                 ip ? ip : "(null)", netmask ? netmask : "(null)", gateway ? gateway : "(null)");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t err = esp_netif_dhcpc_stop(netif);
+    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED)
+    {
+        ESP_LOGW(TAG, "Failed to stop DHCP client: %s", esp_err_to_name(err));
+    }
+
+    esp_netif_ip_info_t ip_info = {0};
+    ip_info.ip.addr = ip4.addr;
+    ip_info.netmask.addr = mask4.addr;
+    ip_info.gw.addr = gw4.addr;
+
+    err = esp_netif_set_ip_info(netif, &ip_info);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Failed to set static IP: %s", esp_err_to_name(err));
+        esp_netif_dhcpc_start(netif);
+        return err;
+    }
+
+    if (dns && dns[0] != '\0')
+    {
+        esp_ip4_addr_t dns4 = {0};
+        if (parse_ipv4(dns, &dns4))
+        {
+            esp_netif_dns_info_t dns_info = {0};
+            dns_info.ip.type = ESP_IPADDR_TYPE_V4;
+            dns_info.ip.u_addr.ip4.addr = dns4.addr;
+            err = esp_netif_set_dns_info(netif, ESP_NETIF_DNS_MAIN, &dns_info);
+            if (err != ESP_OK)
+                ESP_LOGW(TAG, "Failed to set DNS %s: %s", dns, esp_err_to_name(err));
+        }
+        else
+        {
+            ESP_LOGW(TAG, "Invalid DNS server ignored: %s", dns);
+        }
+    }
+
+    ESP_LOGI(TAG, "Static IP configured: %s netmask %s gateway %s", ip, netmask, gateway);
+    return ESP_OK;
+}
+
+static void apply_dhcp(esp_netif_t *netif)
+{
+    esp_err_t err = esp_netif_dhcpc_start(netif);
+    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED)
+    {
+        ESP_LOGE(TAG, "Failed to start DHCP client: %s", esp_err_to_name(err));
+        return;
+    }
+
+    ESP_LOGI(TAG, "DHCP enabled");
 }
 
 static void setup_sta(void)
@@ -139,8 +218,8 @@ static void setup_sta(void)
     if (current_config.mode == UM_WIFI_MODE_STA || current_config.mode == UM_WIFI_MODE_APSTA)
     {
         wifi_config_t wifi_config = {0};
-        strcpy((char *)wifi_config.sta.ssid, current_config.sta.ssid);
-        strcpy((char *)wifi_config.sta.password, current_config.sta.password);
+        strlcpy((char *)wifi_config.sta.ssid, current_config.sta.ssid, sizeof(wifi_config.sta.ssid));
+        strlcpy((char *)wifi_config.sta.password, current_config.sta.password, sizeof(wifi_config.sta.password));
         if (strlen(current_config.sta.password) == 0)
         {
             wifi_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
@@ -173,9 +252,9 @@ static void setup_ap(void)
     if (current_config.mode == UM_WIFI_MODE_AP || current_config.mode == UM_WIFI_MODE_APSTA)
     {
         wifi_config_t wifi_config = {0};
-        strcpy((char *)wifi_config.ap.ssid, current_config.ap.ssid);
-        strcpy((char *)wifi_config.ap.password, current_config.ap.password);
-        wifi_config.ap.ssid_len = strlen(current_config.ap.ssid);
+        strlcpy((char *)wifi_config.ap.ssid, current_config.ap.ssid, sizeof(wifi_config.ap.ssid));
+        strlcpy((char *)wifi_config.ap.password, current_config.ap.password, sizeof(wifi_config.ap.password));
+        wifi_config.ap.ssid_len = strlen((char *)wifi_config.ap.ssid);
         wifi_config.ap.channel = current_config.ap.channel;
         wifi_config.ap.max_connection = current_config.ap.max_connections;
 
@@ -228,22 +307,22 @@ static void register_event_handlers(void)
 
 static void unregister_event_handlers(void)
 {
-    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_START, wifi_event_sta_start_handler, NULL);
-    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, wifi_event_sta_connected_handler, NULL);
-    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, wifi_event_disconnected_handler, NULL);
-    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_START, wifi_event_ap_start_handler, NULL);
-    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STOP, wifi_event_ap_stop_handler, NULL);
-    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, wifi_event_ap_staconnected_handler, NULL);
-    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED, wifi_event_ap_stadisconnected_handler, NULL);
+    esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_STA_START, wifi_event_sta_start_handler);
+    esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, wifi_event_sta_connected_handler);
+    esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, wifi_event_disconnected_handler);
+    esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_AP_START, wifi_event_ap_start_handler);
+    esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_AP_STOP, wifi_event_ap_stop_handler);
+    esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, wifi_event_ap_staconnected_handler);
+    esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED, wifi_event_ap_stadisconnected_handler);
 
     if (current_config.mode == UM_WIFI_MODE_STA || current_config.mode == UM_WIFI_MODE_APSTA)
     {
-        esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_event_got_ip_handler, NULL);
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_event_got_ip_handler);
     }
 
     if (current_config.mode == UM_WIFI_MODE_AP || current_config.mode == UM_WIFI_MODE_APSTA)
     {
-        esp_event_handler_register(IP_EVENT, IP_EVENT_ASSIGNED_IP_TO_CLIENT, ip_event_ap_staipassigned_handler, NULL);
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_ASSIGNED_IP_TO_CLIENT, ip_event_ap_staipassigned_handler);
     }
 }
 
@@ -261,9 +340,28 @@ static void init_internal(um_wifi_config_t *config)
     if (current_config.mode == UM_WIFI_MODE_STA || current_config.mode == UM_WIFI_MODE_APSTA)
     {
         sta_netif = esp_netif_create_default_wifi_sta();
+        if (sta_netif == NULL)
+        {
+            ESP_LOGE(TAG, "Failed to create STA netif");
+            return;
+        }
+
+        // Hostname должен быть задан до старта DHCP-клиента
+        apply_hostname(sta_netif, current_config.hostname);
+
         if (current_config.ip_mode == UM_WIFI_IP_STATIC)
         {
-            apply_static_ip(sta_netif, current_config.ip, current_config.netmask, current_config.gateway);
+            esp_err_t ip_err = apply_static_ip(sta_netif, current_config.ip, current_config.netmask,
+                                               current_config.gateway, current_config.dns);
+            if (ip_err != ESP_OK)
+            {
+                ESP_LOGW(TAG, "Static IP not applied, falling back to DHCP");
+                apply_dhcp(sta_netif);
+            }
+        }
+        else
+        {
+            apply_dhcp(sta_netif);
         }
     }
 
@@ -271,6 +369,9 @@ static void init_internal(um_wifi_config_t *config)
     if (current_config.mode == UM_WIFI_MODE_AP || current_config.mode == UM_WIFI_MODE_APSTA)
     {
         ap_netif = esp_netif_create_default_wifi_ap();
+        // AP всегда работает на 192.168.4.1 (см. um_network); hostname задаём
+        // только для единообразия, на выдачу адресов клиентам он не влияет.
+        apply_hostname(ap_netif, current_config.hostname);
     }
 
     wifi_init_config_t wifi_init_cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -293,23 +394,28 @@ static void init_internal(um_wifi_config_t *config)
     vTaskDelay(pdMS_TO_TICKS(2000));
 }
 
-void um_wifi_init(um_wifi_config_t *config)
-{
-    init_internal(config);
-}
-
-void um_wifi_reinit(um_wifi_config_t *config)
+static void stop_internal(void)
 {
     if (!is_initialized)
     {
-        um_wifi_init(config);
         return;
     }
 
-    ESP_LOGI(TAG, "Reinitializing WiFi...");
+    ESP_LOGI(TAG, "Stopping WiFi...");
 
-    esp_wifi_stop();
-    esp_wifi_deinit();
+    unregister_event_handlers();
+
+    esp_err_t err = esp_wifi_stop();
+    if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT)
+    {
+        ESP_LOGW(TAG, "esp_wifi_stop failed: %s", esp_err_to_name(err));
+    }
+
+    err = esp_wifi_deinit();
+    if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT)
+    {
+        ESP_LOGW(TAG, "esp_wifi_deinit failed: %s", esp_err_to_name(err));
+    }
 
     if (sta_netif)
     {
@@ -322,10 +428,30 @@ void um_wifi_reinit(um_wifi_config_t *config)
         ap_netif = NULL;
     }
 
-    // Отписка от обработчиков через um_events
-    unregister_event_handlers();
+    is_initialized = false;
+    sta_connected = false;
+    memset(&current_config, 0, sizeof(current_config));
+}
+
+void um_wifi_init(um_wifi_config_t *config)
+{
+    if (config == NULL || config->mode == UM_WIFI_MODE_NULL)
+    {
+        stop_internal();
+        return;
+    }
+
+    if (is_initialized)
+    {
+        stop_internal();
+    }
 
     init_internal(config);
+}
+
+void um_wifi_reinit(um_wifi_config_t *config)
+{
+    um_wifi_init(config);
 }
 
 void um_wifi_disconnect(void)

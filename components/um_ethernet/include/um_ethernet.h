@@ -27,6 +27,7 @@ extern "C"
     typedef struct
     {
         um_eth_mode_t mode;
+        char hostname[33];
         char ip[16];
         char netmask[16];
         char gateway[16];

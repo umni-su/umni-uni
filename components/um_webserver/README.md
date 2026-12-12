@@ -220,36 +220,7 @@ um_webserver_register_post("/api/echo", post_echo);
 // {"message": "Hello", "value": 123}
 // Ответ: {"success":true,"data":{"message":"Hello","value":123}}
 ```
-2. Логин/аутентификация
-```c
-static esp_err_t post_login(httpd_req_t *req, cJSON *input, cJSON **output)
-{
-    // Извлекаем данные из запроса
-    cJSON *username = cJSON_GetObjectItem(input, "username");
-    cJSON *password = cJSON_GetObjectItem(input, "password");
-    
-    if (!username || !password || !username->valuestring || !password->valuestring) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    
-    // Проверка (в реальности - из NVS)
-    if (strcmp(username->valuestring, "admin") == 0 && 
-        strcmp(password->valuestring, "1234") == 0) {
-        
-        cJSON *data = cJSON_CreateObject();
-        cJSON_AddStringToObject(data, "token", "secret_token_12345");
-        cJSON_AddNumberToObject(data, "expires_in", 3600);
-        
-        *output = data;
-        return ESP_OK;
-    }
-    
-    return ESP_ERR_NOT_FOUND;  // Неверные учетные данные
-}
-
-um_webserver_register_post("/api/login", post_login);
-```
-3. Управление выходом (реле)
+2. Управление выходом (реле)
 ```c
 static esp_err_t post_set_output(httpd_req_t *req, cJSON *input, cJSON **output)
 {
@@ -277,7 +248,7 @@ static esp_err_t post_set_output(httpd_req_t *req, cJSON *input, cJSON **output)
 
 um_webserver_register_post("/api/output", post_set_output);
 ```
-4. Сохранение конфигурации
+3. Сохранение конфигурации
 ```c
 static esp_err_t post_save_config(httpd_req_t *req, cJSON *input, cJSON **output)
 {
@@ -323,7 +294,7 @@ static esp_err_t post_save_config(httpd_req_t *req, cJSON *input, cJSON **output
 
 um_webserver_register_post("/api/config", post_save_config);
 ```
-5. Пакетное обновление нескольких значений
+4. Пакетное обновление нескольких значений
 ```c
 static esp_err_t post_batch_update(httpd_req_t *req, cJSON *input, cJSON **output)
 {
@@ -378,7 +349,7 @@ static esp_err_t post_batch_update(httpd_req_t *req, cJSON *input, cJSON **outpu
 
 um_webserver_register_post("/api/batch", post_batch_update);
 ```
-6. Создание нового ресурса (например, добавление датчика)
+5. Создание нового ресурса (например, добавление датчика)
 ```c
 static esp_err_t post_add_sensor(httpd_req_t *req, cJSON *input, cJSON **output)
 {
@@ -407,7 +378,7 @@ static esp_err_t post_add_sensor(httpd_req_t *req, cJSON *input, cJSON **output)
 
 um_webserver_register_post("/api/sensors", post_add_sensor);
 ```
-7. Выполнение команды на устройстве
+6. Выполнение команды на устройстве
 ```c
 static esp_err_t post_command(httpd_req_t *req, cJSON *input, cJSON **output)
 {
@@ -451,7 +422,7 @@ static esp_err_t post_command(httpd_req_t *req, cJSON *input, cJSON **output)
 
 um_webserver_register_post("/api/command", post_command);
 ```
-8. Валидация входных данных
+7. Валидация входных данных
 ```c
 static esp_err_t post_update_thresholds(httpd_req_t *req, cJSON *input, cJSON **output)
 {
@@ -490,7 +461,7 @@ static esp_err_t post_update_thresholds(httpd_req_t *req, cJSON *input, cJSON **
 
 um_webserver_register_post("/api/thresholds", post_update_thresholds);
 ```
-9. Загрузка файла конфигурации (JSON)
+8. Загрузка файла конфигурации (JSON)
 ```c
 static esp_err_t post_upload_config(httpd_req_t *req, cJSON *input, cJSON **output)
 {
@@ -530,7 +501,7 @@ static esp_err_t post_upload_config(httpd_req_t *req, cJSON *input, cJSON **outp
 
 um_webserver_register_post("/api/config/upload", post_upload_config);
 ```
-10. Комбинированный пример с разными типами данных
+9. Комбинированный пример с разными типами данных
 ```c
 static esp_err_t post_telemetry(httpd_req_t *req, cJSON *input, cJSON **output)
 {

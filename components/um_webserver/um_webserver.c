@@ -8,6 +8,7 @@
 #include <sys/param.h>
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_netif.h"
 
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -242,7 +243,7 @@ static esp_err_t base_post_handler_from(httpd_req_t *req,
 static esp_err_t authorize_get_request(httpd_req_t *req)
 {
     um_auth_ctx_t actx = {.kind = UM_AUTH_NONE};
-    bool local = (strcmp(req->uri, "/api/login") == 0) || check_auth(req);
+    bool local = check_auth(req);
     if (local)
         actx.kind = UM_AUTH_LOCAL;
 
@@ -280,7 +281,7 @@ static esp_err_t get_wrapper(httpd_req_t *req)
 esp_err_t post_wrapper(httpd_req_t *req)
 {
     um_auth_ctx_t actx = {.kind = UM_AUTH_NONE};
-    bool local = (strcmp(req->uri, "/api/login") == 0) || check_auth(req);
+    bool local = check_auth(req);
     if (local)
         actx.kind = UM_AUTH_LOCAL;
 
@@ -2018,36 +2019,6 @@ static esp_err_t um_webserver_post_dashboard_reset(httpd_req_t *req, cJSON *inpu
 }
 #endif // UM_FEATURE_ENABLED(DASHBOARD)
 
-/**
- * @brief Обработчик для входа (POST)
- */
-static esp_err_t um_webserver_login_handler(httpd_req_t *req, cJSON *input, cJSON **output)
-{
-    // Извлекаем данные из запроса
-    cJSON *username = cJSON_GetObjectItem(input, "username");
-    cJSON *password = cJSON_GetObjectItem(input, "password");
-
-    if (!username || !password || !username->valuestring || !password->valuestring)
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    // Проверка (в реальности - из NVS)
-    if (strcmp(username->valuestring, "admin") == 0 &&
-        strcmp(password->valuestring, "1234") == 0)
-    {
-
-        cJSON *data = cJSON_CreateObject();
-        cJSON_AddStringToObject(data, "token", "secret_token_12345");
-        cJSON_AddNumberToObject(data, "expires_in", 3600);
-
-        *output = data;
-        return ESP_OK;
-    }
-
-    return ESP_ERR_NOT_FOUND; // Неверные учетные данные
-}
-
 static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *input, cJSON **output)
 {
     // Ключ настройки
@@ -2413,8 +2384,166 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
  *   "eth_dns": "8.8.8.8"
  * }
  */
+static bool um_webserver_is_valid_ipv4(const char *value)
+{
+    esp_ip4_addr_t addr = {0};
+    return value != NULL && value[0] != '\0' &&
+           esp_netif_str_to_ip4(value, &addr) == ESP_OK && addr.addr != 0;
+}
+
+/**
+ * @brief Проверяет IPv4-поле запроса: если поле передано строкой, оно должно быть валидным.
+ * Пустая строка допустима только для необязательных полей (DNS).
+ */
+static esp_err_t um_webserver_validate_ipv4_field(cJSON *input, const char *key, bool allow_empty)
+{
+    cJSON *item = cJSON_GetObjectItem(input, key);
+    if (item == NULL || !cJSON_IsString(item))
+        return ESP_OK;
+
+    if (item->valuestring[0] == '\0')
+        return allow_empty ? ESP_OK : ESP_ERR_INVALID_ARG;
+
+    return um_webserver_is_valid_ipv4(item->valuestring) ? ESP_OK : ESP_ERR_INVALID_ARG;
+}
+
+static uint8_t um_webserver_effective_ip_type(cJSON *input, const char *field, const char *nvs_key)
+{
+    cJSON *item = cJSON_GetObjectItem(input, field);
+    if (cJSON_IsNumber(item) && item->valueint >= UM_NVS_IP_TYPE_DHCP &&
+        item->valueint <= UM_NVS_IP_TYPE_STATIC)
+    {
+        return (uint8_t)item->valueint;
+    }
+
+    int8_t stored = UM_NVS_IP_TYPE_DHCP;
+    if (um_nvs_read_i8(nvs_key, &stored) != ESP_OK)
+        return UM_NVS_IP_TYPE_DHCP;
+
+    return (uint8_t)stored;
+}
+
+/**
+ * @brief Проверяет, что для статического режима есть валидные адреса
+ * (в запросе или уже сохранённые в NVS).
+ */
+static bool um_webserver_has_valid_static_config(cJSON *input, const char *ip_field, const char *ip_key,
+                                                 const char *netmask_field, const char *netmask_key,
+                                                 const char *gateway_field, const char *gateway_key)
+{
+    const char *fields[] = {ip_field, netmask_field, gateway_field};
+    const char *keys[] = {ip_key, netmask_key, gateway_key};
+
+    for (int i = 0; i < 3; i++)
+    {
+        cJSON *item = cJSON_GetObjectItem(input, fields[i]);
+        if (cJSON_IsString(item))
+        {
+            if (!um_webserver_is_valid_ipv4(item->valuestring))
+                return false;
+            continue;
+        }
+
+        char *stored = NULL;
+        if (um_nvs_read_str(keys[i], &stored) != ESP_OK || stored == NULL)
+            return false;
+
+        bool valid = um_webserver_is_valid_ipv4(stored);
+        free(stored);
+        if (!valid)
+            return false;
+    }
+
+    return true;
+}
+
+static bool um_webserver_has_network_fields(cJSON *input)
+{
+    static const char *fields[] = {
+        "network_mode",
+        "eth_ip_type", "eth_ip", "eth_netmask", "eth_gateway", "eth_dns",
+        "wifi_sta_ip_type", "wifi_sta_ip", "wifi_sta_netmask", "wifi_sta_gateway",
+        "wifi_sta_dns", "wifi_sta_ssid", "wifi_sta_password"};
+
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+    {
+        if (cJSON_GetObjectItem(input, fields[i]) != NULL)
+            return true;
+    }
+
+    return false;
+}
+
+static esp_err_t um_webserver_validate_network_config(cJSON *input)
+{
+    // Если запрос не меняет сетевые настройки, валидацию пропускаем
+    if (!um_webserver_has_network_fields(input))
+        return ESP_OK;
+
+    // Любые переданные непустые адреса должны быть валидными IPv4
+    if (um_webserver_validate_ipv4_field(input, "eth_ip", true) != ESP_OK ||
+        um_webserver_validate_ipv4_field(input, "eth_netmask", true) != ESP_OK ||
+        um_webserver_validate_ipv4_field(input, "eth_gateway", true) != ESP_OK ||
+        um_webserver_validate_ipv4_field(input, "eth_dns", true) != ESP_OK)
+    {
+        ESP_LOGW(REST_TAG, "Invalid Ethernet IP configuration");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (um_webserver_validate_ipv4_field(input, "wifi_sta_ip", true) != ESP_OK ||
+        um_webserver_validate_ipv4_field(input, "wifi_sta_netmask", true) != ESP_OK ||
+        um_webserver_validate_ipv4_field(input, "wifi_sta_gateway", true) != ESP_OK ||
+        um_webserver_validate_ipv4_field(input, "wifi_sta_dns", true) != ESP_OK)
+    {
+        ESP_LOGW(REST_TAG, "Invalid WiFi STA IP configuration");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t eth_type = um_webserver_effective_ip_type(input, "eth_ip_type", UM_NVS_KEY_ETH_TYPE);
+    if (eth_type == UM_NVS_IP_TYPE_STATIC &&
+        !um_webserver_has_valid_static_config(input, "eth_ip", UM_NVS_KEY_ETH_IP,
+                                              "eth_netmask", UM_NVS_KEY_ETH_NETMASK,
+                                              "eth_gateway", UM_NVS_KEY_ETH_GATEWAY))
+    {
+        ESP_LOGW(REST_TAG, "Static Ethernet IP requires valid ip/netmask/gateway");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t wifi_type = um_webserver_effective_ip_type(input, "wifi_sta_ip_type", UM_NVS_KEY_WIFI_TYPE);
+    if (wifi_type == UM_NVS_IP_TYPE_STATIC &&
+        !um_webserver_has_valid_static_config(input, "wifi_sta_ip", UM_NVS_KEY_WIFI_IP,
+                                              "wifi_sta_netmask", UM_NVS_KEY_WIFI_NETMASK,
+                                              "wifi_sta_gateway", UM_NVS_KEY_WIFI_GATEWAY))
+    {
+        ESP_LOGW(REST_TAG, "Static WiFi IP requires valid ip/netmask/gateway");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    cJSON *ssid = cJSON_GetObjectItem(input, "wifi_sta_ssid");
+    if (cJSON_IsString(ssid) && strlen(ssid->valuestring) > 32)
+    {
+        ESP_LOGW(REST_TAG, "WiFi SSID must not exceed 32 bytes");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    cJSON *password = cJSON_GetObjectItem(input, "wifi_sta_password");
+    if (cJSON_IsString(password) && password->valuestring[0] != '\0' &&
+        (strlen(password->valuestring) < 8 || strlen(password->valuestring) > 63))
+    {
+        ESP_LOGW(REST_TAG, "WiFi password must be 8..63 characters or empty");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    return ESP_OK;
+}
+
 static esp_err_t um_webserver_configuration_handler(httpd_req_t *req, cJSON *input, cJSON **output)
 {
+    esp_err_t validation = um_webserver_validate_network_config(input);
+    if (validation != ESP_OK)
+    {
+        return validation;
+    }
     // ========== СИСТЕМНЫЕ НАСТРОЙКИ ==========
 
     bool change_credentials = false;
@@ -2582,19 +2711,13 @@ static esp_err_t um_webserver_configuration_handler(httpd_req_t *req, cJSON *inp
     }
 
     // ========== НАСТРОЙКИ WIFI AP ==========
-
-    cJSON *wifi_ap_ssid = cJSON_GetObjectItem(input, "wifi_ap_ssid");
-    if (cJSON_IsString(wifi_ap_ssid) && strlen(wifi_ap_ssid->valuestring) > 0)
+    // SSID точки доступа всегда берётся из hostname устройства, поэтому
+    // wifi_ap_ssid/wifi_ap_password не сохраняем: раньше они писались в
+    // STA-ключи и молча ломали подключение к внешней сети.
+    if (cJSON_GetObjectItem(input, "wifi_ap_ssid") != NULL ||
+        cJSON_GetObjectItem(input, "wifi_ap_password") != NULL)
     {
-        um_nvs_set_wifi_sta_ssid(wifi_ap_ssid->valuestring); // Используем те же ключи для AP
-        ESP_LOGI(REST_TAG, "WiFi AP SSID saved: %s", wifi_ap_ssid->valuestring);
-    }
-
-    cJSON *wifi_ap_password = cJSON_GetObjectItem(input, "wifi_ap_password");
-    if (cJSON_IsString(wifi_ap_password))
-    {
-        um_nvs_set_wifi_sta_password(wifi_ap_password->valuestring);
-        ESP_LOGI(REST_TAG, "WiFi AP password saved");
+        ESP_LOGW(REST_TAG, "wifi_ap_* ignored: AP SSID is derived from hostname");
     }
 
     // ========== НАСТРОЙКИ ETHERNET ==========
@@ -2812,8 +2935,17 @@ static esp_err_t um_webserver_get_configuration(httpd_req_t *req, cJSON **output
 
     // ========== НАСТРОЙКИ WIFI AP ==========
 
-    // AP использует те же ключи что и STA для SSID/PWD
-    cJSON_AddStringToObject(data, "wifi_ap_ssid", wifi_sta_ssid ? wifi_sta_ssid : NULL);
+    // SSID точки доступа совпадает с hostname устройства
+    char *hostname = NULL;
+    if (um_helpers_get_hostname(&hostname) == ESP_OK && hostname != NULL)
+    {
+        cJSON_AddStringToObject(data, "wifi_ap_ssid", hostname);
+        free(hostname);
+    }
+    else
+    {
+        cJSON_AddNullToObject(data, "wifi_ap_ssid");
+    }
     cJSON_AddNullToObject(data, "wifi_ap_password"); // Пароль не возвращаем
 
     // ========== НАСТРОЙКИ ETHERNET ==========
@@ -3337,7 +3469,7 @@ esp_err_t um_webserver_start(void)
     strlcpy(s_rest_context->base_path, base_path, sizeof(s_rest_context->base_path));
 
     config.uri_match_fn = httpd_uri_match_wildcard;
-    /* 32 статических registration + TRUST/proxy + wildcard-слоты.
+    /* 31 статическая регистрация + TRUST/proxy + wildcard-слоты.
      * 20+10 уже не хватало: httpd молча пропускал последние хендлеры. */
     config.max_uri_handlers = 64;
     ESP_LOGI(REST_TAG, "HTTP max_uri_handlers=%d", config.max_uri_handlers);
@@ -3361,7 +3493,6 @@ esp_err_t um_webserver_start(void)
     um_webserver_register_get("/api/conf", get_config_data);
     um_webserver_register_get("/api/reboot", um_webserver_reboot_handler);
     um_webserver_register_post("/api/switch", um_webserver_on_off_handler);
-    um_webserver_register_post("/api/login", um_webserver_login_handler);
     um_webserver_register_post("/api/beep", um_webserver_beep_handler);
 #if UM_FEATURE_ENABLED(OPENTHERM)
     um_webserver_register_post("/api/opentherm/reset", um_webserver_opentherm_reset_handler);

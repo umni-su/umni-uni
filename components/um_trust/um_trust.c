@@ -635,9 +635,6 @@ bool um_trust_enforce(const um_auth_ctx_t *ctx, httpd_req_t *req, cJSON *input)
                  cJSON_IsString(setting) ? setting->valuestring : "<none>");
         return false;
     }
-    if (!strncmp(uri, "/api/login", 10))
-        return false;
-
     /* POST /api/state: capability и есть право (inp1, out3, adc1 …) */
     if (!strncmp(uri, "/api/state", 10))
     {

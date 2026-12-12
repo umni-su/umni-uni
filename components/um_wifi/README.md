@@ -9,6 +9,7 @@
 um_wifi_config_t config = {
     .mode = UM_WIFI_MODE_STA,
     .ip_mode = UM_WIFI_IP_DHCP,
+    .hostname = "umni-c1-a1b2c3",
     .sta = {
         .ssid = "MyWiFi",
         .password = "password123",
@@ -118,6 +119,7 @@ void app_main(void)
     um_wifi_config_t config = {
         .mode = UM_WIFI_MODE_STA,
         .ip_mode = UM_WIFI_IP_STATIC,
+        .hostname = "umni-c1-a1b2c3",
         .ip = "192.168.1.100",
         .netmask = "255.255.255.0",
         .gateway = "192.168.1.1",
@@ -132,6 +134,17 @@ void app_main(void)
     um_wifi_init(&config);
 }
 ```
+
+Статический конфиг проверяется: пустые или невалидные ip/netmask/gateway
+приводят к предупреждению и откату на DHCP. DNS применяется через
+`esp_netif_set_dns_info()`. Для AP поля адресов игнорируются — точка доступа
+всегда на `192.168.4.1`; SSID AP в `um_network` берётся из hostname, пароль —
+из пароля STA (пустой = открытая сеть).
+
+## Hostname
+`hostname` (до 32 байт) применяется к STA-интерфейсу до старта DHCP-клиента:
+он попадает в DHCP-опцию 12 (имя устройства в аренде роутера) и используется
+mDNS. Если поле пустое, действует `CONFIG_LWIP_LOCAL_HOSTNAME`.
 
 ## Переинициализация
 Смена конфигурации без перезагрузки устройства:
