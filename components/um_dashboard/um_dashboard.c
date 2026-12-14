@@ -63,7 +63,6 @@ typedef struct
 
 /* ---- состояние модуля ---- */
 static um_dash_page_t s_pages[UM_DASHBOARD_PAGES_MAX];
-static um_dash_page_t s_tx[UM_DASHBOARD_PAGES_MAX];
 static uint8_t s_count = 0;
 static SemaphoreHandle_t s_lock = NULL;
 
@@ -972,16 +971,23 @@ esp_err_t um_dashboard_page_add(cJSON *page, uint8_t *out_id)
     }
     parsed.id = id;
 
-    memcpy(s_tx, s_pages, sizeof(s_tx));
-    s_tx[s_count] = parsed;
-    err = write_locked(s_tx, (uint8_t)(s_count + 1));
+    um_dash_page_t *tx = malloc(sizeof(s_pages));
+    if (!tx)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(tx, s_pages, sizeof(s_pages));
+    tx[s_count] = parsed;
+    err = write_locked(tx, (uint8_t)(s_count + 1));
     if (err == ESP_OK)
     {
-        memcpy(s_pages, s_tx, sizeof(s_pages));
+        memcpy(s_pages, tx, sizeof(s_pages));
         s_count++;
         *out_id = id;
     }
 
+    free(tx);
     xSemaphoreGive(s_lock);
     if (err == ESP_OK)
         ESP_LOGI(TAG, "Page %u added (cards %u)", (unsigned)id, (unsigned)parsed.count);
@@ -1010,12 +1016,19 @@ esp_err_t um_dashboard_page_put(uint8_t id, cJSON *page)
         return ESP_ERR_NOT_FOUND;
     }
 
-    memcpy(s_tx, s_pages, sizeof(s_tx));
-    s_tx[idx] = parsed;
-    err = write_locked(s_tx, s_count);
+    um_dash_page_t *tx = malloc(sizeof(s_pages));
+    if (!tx)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(tx, s_pages, sizeof(s_pages));
+    tx[idx] = parsed;
+    err = write_locked(tx, s_count);
     if (err == ESP_OK)
-        memcpy(s_pages, s_tx, sizeof(s_pages));
+        memcpy(s_pages, tx, sizeof(s_pages));
 
+    free(tx);
     xSemaphoreGive(s_lock);
     if (err == ESP_OK)
         ESP_LOGI(TAG, "Page %u updated (cards %u)", (unsigned)id, (unsigned)parsed.count);
@@ -1039,18 +1052,25 @@ esp_err_t um_dashboard_page_delete(uint8_t id)
         return ESP_ERR_NOT_FOUND;
     }
 
-    memcpy(s_tx, s_pages, sizeof(s_tx));
+    um_dash_page_t *tx = malloc(sizeof(s_pages));
+    if (!tx)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(tx, s_pages, sizeof(s_pages));
     for (uint8_t i = (uint8_t)idx; i + 1 < s_count; i++)
-        s_tx[i] = s_tx[i + 1];
-    memset(&s_tx[s_count - 1], 0, sizeof(s_tx[0]));
+        tx[i] = tx[i + 1];
+    memset(&tx[s_count - 1], 0, sizeof(tx[0]));
 
-    esp_err_t err = write_locked(s_tx, (uint8_t)(s_count - 1));
+    esp_err_t err = write_locked(tx, (uint8_t)(s_count - 1));
     if (err == ESP_OK)
     {
-        memcpy(s_pages, s_tx, sizeof(s_pages));
+        memcpy(s_pages, tx, sizeof(s_pages));
         s_count--;
     }
 
+    free(tx);
     xSemaphoreGive(s_lock);
     if (err == ESP_OK)
         ESP_LOGI(TAG, "Page %u deleted", (unsigned)id);
@@ -1098,11 +1118,18 @@ esp_err_t um_dashboard_set_order(cJSON *ids)
 
     if (err == ESP_OK)
     {
+        um_dash_page_t *tx = malloc(sizeof(s_pages));
+        if (!tx)
+        {
+            xSemaphoreGive(s_lock);
+            return ESP_ERR_NO_MEM;
+        }
         for (int i = 0; i < n; i++)
-            s_tx[i] = s_pages[find_page_locked(order[i])];
-        err = write_locked(s_tx, (uint8_t)n);
+            tx[i] = s_pages[find_page_locked(order[i])];
+        err = write_locked(tx, (uint8_t)n);
         if (err == ESP_OK)
-            memcpy(s_pages, s_tx, sizeof(s_pages));
+            memcpy(s_pages, tx, sizeof(s_pages));
+        free(tx);
     }
 
     xSemaphoreGive(s_lock);

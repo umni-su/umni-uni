@@ -125,6 +125,24 @@ static void um_log_task_stack(const char *name, TaskHandle_t handle)
              name, (unsigned)watermark);
 }
 
+/* Диагностика: если free heap ушёл в новый минимум, фиксируем это раз в цикл
+ * опроса датчиков. В отличие от HTTP-трейса, ловит просадки от WiFi/AP,
+ * syslog и фоновых задач. */
+static void um_log_heap_min(void)
+{
+    static size_t s_last_min = (size_t)-1;
+    size_t min_free = esp_get_minimum_free_heap_size();
+
+    if (min_free >= s_last_min)
+        return;
+
+    s_last_min = min_free;
+    ESP_LOGW("MEM", "min=%u free=%u largest=%u",
+             (unsigned)min_free,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+
 static void um_log_known_task_stacks(void)
 {
     static const char *task_names[] = {
@@ -547,6 +565,7 @@ void um_main_device_handler(void *args)
     ESP_LOGI("SENSORS", "Start reading sensors");
     while (true)
     {
+        um_log_heap_min();
 #ifdef CONFIG_HEAP_TRACING_STANDALONE
         s_loop_num++;
         if (s_loop_num == 2) // Начало окна: 2-й цикл (~63-я секунда работы)
@@ -818,10 +837,13 @@ void app_main(void)
     // Создаем очередь для сенсоров
     sensor_queue = xQueueCreate(20, sizeof(sensor_queue_item_t));
 
+    /* Воркер вебхуков создаётся лениво: при выключенной галочке не держим
+     * 8 КБ стека и ~6 КБ очереди. Здесь готовим только статический мьютекс,
+     * чтобы первый включённый enqueue не создал воркер дважды. */
 #if UM_FEATURE_ENABLED(WEBHOOKS)
-    if (um_webhooks_init() != ESP_OK)
+    if (um_webhooks_preinit() != ESP_OK)
     {
-        ESP_LOGE(TAG, "Failed to initialize webhook worker");
+        ESP_LOGE(TAG, "Failed to initialize webhook lock");
     }
 #endif
 

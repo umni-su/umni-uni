@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Mikhail Sazanov <m@sazanof.ru>
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#include "sdkconfig.h"
+#include "base_config.h"
+
+#if UM_FEATURE_ENABLED(WIFI)
+
 // um_wifi.c
 #include "um_wifi.h"
 #include "um_events.h"
@@ -671,3 +676,5 @@ wifi_ap_record_t *um_wifi_scan(uint16_t *count)
 
     return records;
 }
+
+#endif // UM_FEATURE_ENABLED(WIFI)

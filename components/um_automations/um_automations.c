@@ -36,12 +36,14 @@ static const char *TAG = "um_automations";
 #define LOCAL_SENSOR_STALE_AFTER_MS 180000
 #define PEER_WATCHDOG_TICK_MS 10000
 #define PEER_ACTION_QUEUE_SIZE 16
-#define PEER_ACTION_STACK 4096
+/* auto_act выполняет peer-действия (HTTP-клиент + cJSON + обновление trust).
+ * Watermark в простое не показателен; 4096 оказалось мало при реальном
+ * peer-действии. 8192 — с запасом, не уменьшать без нагрузочного теста. */
+#define PEER_ACTION_STACK 8192
 #define PEER_WATCHDOG_STACK 3072
 
 /* ---- состояние модуля ---- */
 static um_automation_rule_t s_rules[UM_AUTOMATIONS_MAX_RULES];
-static um_automation_rule_t s_tx_rules[UM_AUTOMATIONS_MAX_RULES];
 static uint8_t s_rule_count = 0;
 
 /* Компактная таблица ID peer-ов. Индекс 0 зарезервирован за локальным устройством. */
@@ -1470,8 +1472,14 @@ esp_err_t um_automations_add_rule(cJSON *rule_json)
         return ESP_ERR_NO_MEM;
     }
 
-    um_automation_rule_t *next = s_tx_rules;
-    memcpy(next, s_rules, sizeof(s_tx_rules));
+    /* Staging только на время записи: не держим вторую копию правил в BSS. */
+    um_automation_rule_t *next = malloc(sizeof(s_rules));
+    if (!next)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(next, s_rules, sizeof(s_rules));
     if (rule.id == 0)
         rule.id = next_rule_id_locked();
     uint8_t count = s_rule_count + 1;
@@ -1488,6 +1496,7 @@ esp_err_t um_automations_add_rule(cJSON *rule_json)
         recompute_rules_locked();
     }
 
+    free(next);
     xSemaphoreGive(s_lock);
     return err;
 }
@@ -1514,8 +1523,13 @@ esp_err_t um_automations_remove_rule(uint32_t id)
         return ESP_ERR_NOT_FOUND;
     }
 
-    um_automation_rule_t *next = s_tx_rules;
-    memcpy(next, s_rules, sizeof(s_tx_rules));
+    um_automation_rule_t *next = malloc(sizeof(s_rules));
+    if (!next)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(next, s_rules, sizeof(s_rules));
     for (uint8_t j = (uint8_t)target; j + 1 < s_rule_count; j++)
         next[j] = next[j + 1];
     uint8_t count = s_rule_count - 1;
@@ -1532,6 +1546,7 @@ esp_err_t um_automations_remove_rule(uint32_t id)
         ESP_LOGI(TAG, "Rule %u removed", id);
     }
 
+    free(next);
     xSemaphoreGive(s_lock);
     return err;
 }
@@ -1572,8 +1587,13 @@ esp_err_t um_automations_update_rule(uint32_t id, cJSON *rule_json)
         rule.active = s_rules[target].active;
     rule.id = id;
 
-    um_automation_rule_t *next = s_tx_rules;
-    memcpy(next, s_rules, sizeof(s_tx_rules));
+    um_automation_rule_t *next = malloc(sizeof(s_rules));
+    if (!next)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(next, s_rules, sizeof(s_rules));
     next[target] = rule;
 
     err = write_rules_json(next, s_rule_count);
@@ -1585,6 +1605,7 @@ esp_err_t um_automations_update_rule(uint32_t id, cJSON *rule_json)
         recompute_rules_locked();
     }
 
+    free(next);
     xSemaphoreGive(s_lock);
     return err;
 }
@@ -1611,8 +1632,13 @@ esp_err_t um_automations_set_rule_active(uint32_t id, bool active)
         return ESP_ERR_NOT_FOUND;
     }
 
-    um_automation_rule_t *next = s_tx_rules;
-    memcpy(next, s_rules, sizeof(s_tx_rules));
+    um_automation_rule_t *next = malloc(sizeof(s_rules));
+    if (!next)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(next, s_rules, sizeof(s_rules));
     next[target].active = active;
 
     esp_err_t err = write_rules_json(next, s_rule_count);
@@ -1626,6 +1652,7 @@ esp_err_t um_automations_set_rule_active(uint32_t id, bool active)
         ESP_LOGI(TAG, "Rule %u %s", id, active ? "activated" : "deactivated");
     }
 
+    free(next);
     xSemaphoreGive(s_lock);
     return err;
 }

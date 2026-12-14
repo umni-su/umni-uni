@@ -21,7 +21,9 @@ static const char *TAG = "network";
 
 uint8_t network_mode = 0;
 um_eth_config_t eth_config;
+#if UM_FEATURE_ENABLED(WIFI)
 um_wifi_config_t wifi_config;
+#endif
 
 static bool has_valid_ipv4(const char *str)
 {
@@ -45,6 +47,7 @@ static void load_hostname_into(char *dst, size_t dst_size)
     free(hostname);
 }
 
+#if UM_FEATURE_ENABLED(WIFI)
 static void load_wifi_sta_config_from_nvs(um_wifi_config_t *config)
 {
     char *ssid = NULL;
@@ -147,11 +150,14 @@ static void load_wifi_ap_config_from_nvs(um_wifi_config_t *config)
     }
 
     config->ap.channel = 6;
-    config->ap.max_connections = 4;
+    /* AP — резервный режим для настройки; двух клиентов достаточно и это
+     * заметно снижает per-station буферы WiFi. */
+    config->ap.max_connections = 2;
     config->ap.hidden = false;
 
     free(password);
 }
+#endif // UM_FEATURE_ENABLED(WIFI)
 
 static void start_eth_with_nvs_config(void)
 {
@@ -220,10 +226,26 @@ esp_err_t um_network_init(void)
         network_mode = UM_NVS_NETWORK_MODE_ETH;
     }
 
+#if !UM_FEATURE_ENABLED(WIFI)
+    /* Устройство могли перепрошить с WiFi-режимом в NVS: без WiFi-фичи
+     * оставлять его без сети нельзя — принудительно переходим на Ethernet. */
+    if (network_mode == UM_NVS_NETWORK_MODE_WIFI_AP ||
+        network_mode == UM_NVS_NETWORK_MODE_WIFI_STA)
+    {
+        ESP_LOGW(TAG, "WiFi feature disabled, switching network mode to Ethernet");
+        network_mode = UM_NVS_NETWORK_MODE_ETH;
+        um_nvs_set_network_mode(network_mode);
+    }
+#endif
+
     // РЕЖИМ КОНФИГУРАЦИИ (перемычка установлена)
     if (!config_state)
     {
+#if UM_FEATURE_ENABLED(WIFI)
         ESP_LOGW(TAG, "CONFIG MODE: Ethernet + WiFi AP (192.168.4.1)");
+#else
+        ESP_LOGW(TAG, "CONFIG MODE: Ethernet only (WiFi feature disabled)");
+#endif
 
 #if UM_FEATURE_ENABLED(ETHERNET)
         start_eth_with_nvs_config();
@@ -248,7 +270,9 @@ esp_err_t um_network_init(void)
         }
         wifi_config.ap.password[0] = '\0'; // Без пароля для простоты
         wifi_config.ap.channel = 6;
-        wifi_config.ap.max_connections = 4;
+        /* Config-портал: реально нужен один клиент. Меньше клиентов —
+         * меньше per-station/BA буферов в WiFi-драйвере. */
+        wifi_config.ap.max_connections = 1;
         wifi_config.ap.hidden = false;
 
         um_wifi_init(&wifi_config);

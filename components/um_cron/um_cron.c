@@ -82,17 +82,14 @@ typedef struct
 } um_cron_rule_t;
 
 static um_cron_rule_t s_rules[UM_CRON_MAX_RULES];
-static um_cron_rule_t s_tx_rules[UM_CRON_MAX_RULES];
 static uint8_t s_rule_count = 0;
 
 /* Таблица имён констант, на которые ссылаются уставки. */
 static char s_refs[UM_CONSTS_MAX][UM_CONSTS_NAME_MAX];
-static char s_tx_refs[UM_CONSTS_MAX][UM_CONSTS_NAME_MAX];
 /* Снимок ссылок на минуту срабатывания, чтобы смена конфига не влияла
  * на уже собранный snapshot действий. */
 static char s_exec_refs[UM_CONSTS_MAX][UM_CONSTS_NAME_MAX];
 static uint8_t s_ref_count = 0;
-static uint8_t s_tx_ref_count = 0;
 static uint8_t s_exec_ref_count = 0;
 
 static SemaphoreHandle_t s_lock = NULL;
@@ -1118,23 +1115,41 @@ static esp_err_t parse_config(cJSON *root, um_cron_rule_t *tmp,
 
 static esp_err_t apply_config(cJSON *root)
 {
+    /* Staging только на время разбора: в BSS не держим вторую копию. */
+    um_cron_rule_t *tx_rules = calloc(UM_CRON_MAX_RULES, sizeof(*tx_rules));
+    char(*tx_refs)[UM_CONSTS_NAME_MAX] = calloc(UM_CONSTS_MAX, sizeof(*tx_refs));
+    if (!tx_rules || !tx_refs)
+    {
+        free(tx_rules);
+        free(tx_refs);
+        return ESP_ERR_NO_MEM;
+    }
+
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+    {
+        free(tx_rules);
+        free(tx_refs);
         return ESP_ERR_TIMEOUT;
+    }
 
     uint8_t count = 0;
-    esp_err_t err = parse_config(root, s_tx_rules, s_tx_refs,
-                                 &s_tx_ref_count, &count);
+    uint8_t tx_ref_count = 0;
+    esp_err_t err = parse_config(root, tx_rules, tx_refs, &tx_ref_count, &count);
     if (err != ESP_OK)
     {
+        free(tx_rules);
+        free(tx_refs);
         xSemaphoreGive(s_lock);
         return err;
     }
 
-    memcpy(s_rules, s_tx_rules, sizeof(s_rules));
+    memcpy(s_rules, tx_rules, sizeof(s_rules));
     s_rule_count = count;
-    memcpy(s_refs, s_tx_refs, sizeof(s_refs));
-    s_ref_count = s_tx_ref_count;
+    memcpy(s_refs, tx_refs, sizeof(s_refs));
+    s_ref_count = tx_ref_count;
     s_skip_minute = true;
+    free(tx_rules);
+    free(tx_refs);
     xSemaphoreGive(s_lock);
 
     ESP_LOGI(TAG, "Loaded %d cron rule(s), %u const ref(s)", count, s_ref_count);
@@ -1258,26 +1273,40 @@ esp_err_t um_cron_set_config(cJSON *root)
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
         return ESP_ERR_TIMEOUT;
 
+    um_cron_rule_t *tx_rules = calloc(UM_CRON_MAX_RULES, sizeof(*tx_rules));
+    char(*tx_refs)[UM_CONSTS_NAME_MAX] = calloc(UM_CONSTS_MAX, sizeof(*tx_refs));
+    if (!tx_rules || !tx_refs)
+    {
+        free(tx_rules);
+        free(tx_refs);
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+
     uint8_t count = 0;
-    esp_err_t err = parse_config(root, s_tx_rules, s_tx_refs,
-                                 &s_tx_ref_count, &count);
+    uint8_t tx_ref_count = 0;
+    esp_err_t err = parse_config(root, tx_rules, tx_refs, &tx_ref_count, &count);
     if (err != ESP_OK)
     {
+        free(tx_rules);
+        free(tx_refs);
         xSemaphoreGive(s_lock);
         return err;
     }
 
-    err = write_rules_json(s_tx_rules, count, s_tx_refs);
+    err = write_rules_json(tx_rules, count, tx_refs);
     if (err == ESP_OK)
     {
-        memcpy(s_rules, s_tx_rules, sizeof(s_rules));
+        memcpy(s_rules, tx_rules, sizeof(s_rules));
         s_rule_count = count;
-        memcpy(s_refs, s_tx_refs, sizeof(s_refs));
-        s_ref_count = s_tx_ref_count;
+        memcpy(s_refs, tx_refs, sizeof(s_refs));
+        s_ref_count = tx_ref_count;
         s_skip_minute = true;
         ESP_LOGI(TAG, "Applied %d cron rule(s), %u const ref(s)", count, s_ref_count);
     }
 
+    free(tx_rules);
+    free(tx_refs);
     xSemaphoreGive(s_lock);
     return err;
 }

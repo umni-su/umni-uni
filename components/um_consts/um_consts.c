@@ -19,7 +19,6 @@ static const char *TAG = "um_consts";
 
 /* ---- состояние модуля ---- */
 static um_const_t s_consts[UM_CONSTS_MAX];
-static um_const_t s_tx[UM_CONSTS_MAX];
 static uint8_t s_count = 0;
 static SemaphoreHandle_t s_lock = NULL;
 
@@ -631,46 +630,56 @@ esp_err_t um_consts_set_values(const um_const_set_t *items, size_t count)
     }
 
     size_t changed_count = 0;
-    memcpy(s_tx, s_consts, sizeof(s_tx));
+    um_const_t *tx = malloc(sizeof(s_consts));
+    if (!tx)
+    {
+        if (count > 1)
+            free(changed);
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(tx, s_consts, sizeof(s_consts));
 
     for (size_t i = 0; i < count; i++)
     {
         int idx = find_locked(items[i].name);
         double value = items[i].value;
-        if (s_tx[idx].type == UM_CONST_TYPE_BOOL)
+        if (tx[idx].type == UM_CONST_TYPE_BOOL)
             value = (value != 0.0) ? 1.0 : 0.0;
-        if (fabs(s_tx[idx].value - value) < 1e-9)
+        if (fabs(tx[idx].value - value) < 1e-9)
             continue;
 
-        s_tx[idx].value = value;
+        tx[idx].value = value;
 
         /* Одинаковые имена в пакете: обновляем один снимок для события. */
         bool duplicate = false;
         for (size_t j = 0; j < changed_count; j++)
         {
-            if (strcmp(changed[j].name, s_tx[idx].name) == 0)
+            if (strcmp(changed[j].name, tx[idx].name) == 0)
             {
-                changed[j] = s_tx[idx];
+                changed[j] = tx[idx];
                 duplicate = true;
                 break;
             }
         }
         if (!duplicate)
-            changed[changed_count++] = s_tx[idx];
+            changed[changed_count++] = tx[idx];
     }
 
     if (changed_count == 0)
     {
+        free(tx);
         if (count > 1)
             free(changed);
         xSemaphoreGive(s_lock);
         return ESP_OK;
     }
 
-    esp_err_t err = write_locked(s_tx, s_count);
+    esp_err_t err = write_locked(tx, s_count);
     if (err == ESP_OK)
-        memcpy(s_consts, s_tx, sizeof(s_consts));
+        memcpy(s_consts, tx, sizeof(s_consts));
 
+    free(tx);
     xSemaphoreGive(s_lock);
 
     if (err == ESP_OK)
@@ -757,18 +766,25 @@ esp_err_t um_consts_add(cJSON *item)
         return ESP_ERR_NO_MEM;
     }
 
-    memcpy(s_tx, s_consts, sizeof(s_tx));
-    s_tx[s_count] = def;
+    um_const_t *tx = malloc(sizeof(s_consts));
+    if (!tx)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(tx, s_consts, sizeof(s_consts));
+    tx[s_count] = def;
 
-    err = write_locked(s_tx, (uint8_t)(s_count + 1));
+    err = write_locked(tx, (uint8_t)(s_count + 1));
     if (err == ESP_OK)
     {
-        memcpy(s_consts, s_tx, sizeof(s_consts));
+        memcpy(s_consts, tx, sizeof(s_consts));
         s_count++;
         ESP_LOGI(TAG, "Const %s added (type %s)", def.name,
                  def.type == UM_CONST_TYPE_BOOL ? "bool" : "number");
     }
 
+    free(tx);
     xSemaphoreGive(s_lock);
     if (err == ESP_OK)
         publish_after_unlock(&def, true);
@@ -797,17 +813,24 @@ esp_err_t um_consts_update(const char *name, cJSON *item)
         return err;
     }
 
-    memcpy(s_tx, s_consts, sizeof(s_tx));
-    s_tx[idx] = updated;
+    um_const_t *tx = malloc(sizeof(s_consts));
+    if (!tx)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(tx, s_consts, sizeof(s_consts));
+    tx[idx] = updated;
 
-    err = write_locked(s_tx, s_count);
+    err = write_locked(tx, s_count);
     if (err == ESP_OK)
     {
-        memcpy(s_consts, s_tx, sizeof(s_consts));
+        memcpy(s_consts, tx, sizeof(s_consts));
         ESP_LOGD(TAG, "Const %s updated", name);
     }
 
     um_const_t snapshot = s_consts[idx];
+    free(tx);
     xSemaphoreGive(s_lock);
 
     if (err == ESP_OK)
@@ -831,19 +854,26 @@ esp_err_t um_consts_remove(const char *name)
 
     um_const_t removed = s_consts[idx];
 
-    memcpy(s_tx, s_consts, sizeof(s_tx));
+    um_const_t *tx = malloc(sizeof(s_consts));
+    if (!tx)
+    {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(tx, s_consts, sizeof(s_consts));
     for (uint8_t i = (uint8_t)idx; i + 1 < s_count; i++)
-        s_tx[i] = s_tx[i + 1];
-    memset(&s_tx[s_count - 1], 0, sizeof(s_tx[0]));
+        tx[i] = tx[i + 1];
+    memset(&tx[s_count - 1], 0, sizeof(tx[0]));
 
-    esp_err_t err = write_locked(s_tx, (uint8_t)(s_count - 1));
+    esp_err_t err = write_locked(tx, (uint8_t)(s_count - 1));
     if (err == ESP_OK)
     {
-        memcpy(s_consts, s_tx, sizeof(s_consts));
+        memcpy(s_consts, tx, sizeof(s_consts));
         s_count--;
         ESP_LOGI(TAG, "Const %s removed", name);
     }
 
+    free(tx);
     xSemaphoreGive(s_lock);
     if (err == ESP_OK)
         publish_after_unlock(&removed, false);

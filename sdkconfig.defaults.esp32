@@ -38,3 +38,15 @@ CONFIG_UM_FEATURE_AUTOMATIONS=y
 # Корневые сертификаты для TLS-клиента (um_webhooks): публичные CA (~16 КБ)
 # Вместо полного бандла (200 CA, ~66 КБ). Меняется только состав CA.
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
+
+# --- Память сети -----------------------------------------------------------
+# lwIP-очереди/окна оставлены дефолтными: после падения в sys_timeout_abs
+# возвращаем известные рабочие значения. Экономию дают staging в heap и,
+# при необходимости, сборка без WiFi.
+
+# --- WiFi: статические и динамические буферы -------------------------------
+# 8 static RX (>= RX_BA_WIN 6, рекомендация IDF) вместо 10: -3.2 КБ постоянно.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+# 16/16 вместо 32/32: ограничивает пик под burst, для 1-2 клиентов достаточно.
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16

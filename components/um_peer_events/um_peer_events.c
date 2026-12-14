@@ -30,6 +30,8 @@ static const char *TAG = "um_peer_events";
 
 #define PEER_EVENT_BUF_SIZE 768
 #define PEER_EVENT_BODY_SIZE 256
+/* peer_pub исторически переполнялся при меньшем размере — 4096. Не уменьшать
+ * без нагрузочного теста с реальными UDP/HTTP peer-событиями. */
 #define PEER_EVENT_STACK 4096
 #define PEER_EVENT_PUB_STACK 4096
 #define PEER_EVENT_QUEUE_SIZE 32

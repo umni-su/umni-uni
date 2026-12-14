@@ -15,6 +15,9 @@
 #include "esp_image_format.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "mbedtls/md.h"
 #include "mbedtls/constant_time.h"
 
@@ -97,6 +100,34 @@
 static const char *REST_TAG = "um_webserver";
 static httpd_handle_t server = NULL;
 static volatile bool s_ota_in_progress = false;
+
+/* Диагностика памяти: логируем только запрос, который опустил глобальный
+ * минимум free heap. Так видно, какой именно URI/этап съел память, без
+ * включения heap tracing (он сам стоит ~19 КБ DRAM).
+ * HTTP-сервер однопоточный, поэтому статической переменной достаточно. */
+static size_t s_req_min_before = 0;
+
+static void um_webserver_mem_trace_begin(void)
+{
+    s_req_min_before = esp_get_minimum_free_heap_size();
+}
+
+static void um_webserver_mem_trace_end(const char *phase, const char *uri)
+{
+    size_t min_free = esp_get_minimum_free_heap_size();
+
+    if (min_free >= s_req_min_before)
+    {
+        return;
+    }
+
+    s_req_min_before = min_free;
+    ESP_LOGW(REST_TAG, "MEM %s %s: free=%u min=%u largest=%u",
+             phase, uri ? uri : "-",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)min_free,
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
 
 bool um_webserver_is_ota_in_progress(void)
 {
@@ -378,6 +409,7 @@ esp_err_t um_webserver_base_get_handler(
     httpd_req_t *req,
     esp_err_t (*get_data)(httpd_req_t *, cJSON **))
 {
+    um_webserver_mem_trace_begin();
     httpd_resp_set_type(req, "application/json");
 
     cJSON *root = cJSON_CreateObject();
@@ -432,6 +464,7 @@ esp_err_t um_webserver_base_get_handler(
     }
 
     cJSON_Delete(root);
+    um_webserver_mem_trace_end("GET", req->uri);
     ESP_LOGD(REST_TAG, "URI %s, heap before: %ld", req->uri, esp_get_free_heap_size());
     return http_ret;
 }
@@ -575,6 +608,7 @@ static esp_err_t base_post_handler_from(
     char *prefetched, size_t prefetched_len)
 {
     (void)prefetched_len;
+    um_webserver_mem_trace_begin();
     httpd_resp_set_type(req, "application/json");
 
     // 1. Читаем тело запроса (то, что прислал клиент), если не передано заранее
@@ -689,6 +723,7 @@ static esp_err_t base_post_handler_from(
     cJSON_Delete(root);
     cJSON_Delete(input);
 
+    um_webserver_mem_trace_end("POST", req->uri);
     ESP_LOGD(REST_TAG, "URI %s, heap before: %ld", req->uri, esp_get_free_heap_size());
 
     return http_ret;
@@ -835,6 +870,48 @@ static esp_err_t um_webserver_reboot_handler(httpd_req_t *req, cJSON **data)
     xTaskCreatePinnedToCore(um_restart, "restart", UM_RESTART_TASK_STACK, NULL, 2, NULL, 0);
     *data = cJSON_CreateObject();
     return ESP_FAIL;
+}
+
+/* Диагностика P1.2: остаток стека (минимум за всё время) по известным задачам.
+ * Имена — как в xTaskCreate; длиннее configMAX_TASK_NAME_LEN-1 обрезаны. */
+static esp_err_t get_task_watermarks(httpd_req_t *req, cJSON **data)
+{
+    (void)req;
+    static const char *names[] = {
+        "sensor_pub", "um_main_device_", "httpd", "um_webhook",
+        "auto_act", "auto_wd", "cron", "peer_evt", "peer_pub",
+        "opentherm", "rf433_task", "rf433_recv", "rf433_search",
+        "dio_input_monit", "alarm_task", "um_beep_task", "Tmr Svc",
+        "esp_timer", "ipc0", "ipc1", "sys_evt", "tiT", "wifi", "mdns",
+        "IDLE0", "IDLE1"};
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *tasks = cJSON_CreateArray();
+    if (!root || !tasks)
+    {
+        cJSON_Delete(root);
+        cJSON_Delete(tasks);
+        return ESP_ERR_NO_MEM;
+    }
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        TaskHandle_t handle = xTaskGetHandle(names[i]);
+        if (handle == NULL)
+            continue;
+
+        cJSON *item = cJSON_CreateObject();
+        if (!item)
+            continue;
+        cJSON_AddStringToObject(item, "name", names[i]);
+        cJSON_AddNumberToObject(item, "free",
+                                (double)uxTaskGetStackHighWaterMark(handle));
+        cJSON_AddItemToArray(tasks, item);
+    }
+
+    cJSON_AddItemToObject(root, "tasks", tasks);
+    *data = root;
+    return ESP_OK;
 }
 
 static esp_err_t get_config_data(httpd_req_t *req, cJSON **data)
@@ -3109,6 +3186,7 @@ static esp_err_t um_webserver_get_configuration(httpd_req_t *req, cJSON **output
     return ESP_OK;
 }
 
+#if UM_FEATURE_ENABLED(WIFI)
 const char *get_auth_mode_name(uint8_t authmode)
 {
     switch (authmode)
@@ -3179,6 +3257,7 @@ static esp_err_t um_webserver_get_wifi_networks(httpd_req_t *req, cJSON **output
 
     return ESP_OK;
 }
+#endif // UM_FEATURE_ENABLED(WIFI)
 
 /**
  * @brief Проверяет, что образ собран для этого устройства (сравнивается project_name из esp_app_desc_t)
@@ -3591,6 +3670,7 @@ esp_err_t um_webserver_start(void)
     }
 
     um_webserver_register_get("/api/systeminfo", get_systeminfo);
+    um_webserver_register_get("/api/diagnostics/tasks", get_task_watermarks);
     um_webserver_register_get("/api/conf", get_config_data);
     um_webserver_register_get("/api/reboot", um_webserver_reboot_handler);
     um_webserver_register_post("/api/switch", um_webserver_on_off_handler);
@@ -3614,7 +3694,9 @@ esp_err_t um_webserver_start(void)
     httpd_register_uri_handler(server, &log_uri);
     um_webserver_register_delete("/api/log", um_webserver_delete_log);
 #endif
+#if UM_FEATURE_ENABLED(WIFI)
     um_webserver_register_get("/api/wifi/scan", um_webserver_get_wifi_networks);
+#endif
     um_webserver_register_post("/api/rf/scan", um_webserver_get_rf433_scan);
 
     um_webserver_register_get("/api/automations", um_webserver_get_automations);

@@ -12,6 +12,7 @@
 #include "um_nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,20 @@ typedef struct
 static QueueHandle_t s_queue = NULL;
 static TaskHandle_t s_task = NULL;
 static uint32_t s_dropped = 0;
+
+/* Ленивое создание воркера может произойти из нескольких задач одновременно.
+ * Мьютекс статический, чтобы preinit не выделял heap. */
+static StaticSemaphore_t s_init_lock_storage;
+static SemaphoreHandle_t s_init_lock = NULL;
+
+esp_err_t um_webhooks_preinit(void)
+{
+    if (s_init_lock == NULL)
+    {
+        s_init_lock = xSemaphoreCreateMutexStatic(&s_init_lock_storage);
+    }
+    return s_init_lock ? ESP_OK : ESP_ERR_NO_MEM;
+}
 
 static size_t webhook_free_heap(void)
 {
@@ -155,7 +170,8 @@ static esp_err_t um_webhooks_send_request(const char *url, const char *method,
         .timeout_ms = timeout_ms > 0 ? timeout_ms : UM_WEBHOOK_DEFAULT_TIMEOUT_MS,
         .buffer_size = 1024,
         .buffer_size_tx = 2048,
-        .skip_cert_common_name_check = true,
+        /* Не отключаем проверку имени: вместе с ней esp-tls выключает SNI,
+         * и виртуальные хосты отдают чужой/дефолтный сертификат. */
         .keep_alive_enable = false,
     };
 
@@ -322,8 +338,20 @@ static void um_webhooks_worker(void *arg)
 
 esp_err_t um_webhooks_init(void)
 {
+    esp_err_t lock_err = um_webhooks_preinit();
+    if (lock_err != ESP_OK)
+    {
+        return lock_err;
+    }
+
+    if (xSemaphoreTake(s_init_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+    {
+        return ESP_ERR_TIMEOUT;
+    }
+
     if (s_queue != NULL)
     {
+        xSemaphoreGive(s_init_lock);
         return ESP_OK;
     }
 
@@ -331,6 +359,7 @@ esp_err_t um_webhooks_init(void)
     if (s_queue == NULL)
     {
         ESP_LOGE(TAG, "Failed to create webhook queue");
+        xSemaphoreGive(s_init_lock);
         return ESP_ERR_NO_MEM;
     }
 
@@ -340,9 +369,11 @@ esp_err_t um_webhooks_init(void)
         ESP_LOGE(TAG, "Failed to create webhook task");
         vQueueDelete(s_queue);
         s_queue = NULL;
+        xSemaphoreGive(s_init_lock);
         return ESP_ERR_NO_MEM;
     }
 
+    xSemaphoreGive(s_init_lock);
     ESP_LOGI(TAG, "Webhook worker started (%d slots)", UM_WEBHOOK_QUEUE_LEN);
     return ESP_OK;
 }
@@ -387,6 +418,17 @@ esp_err_t um_webhooks_send_sync(const char *json_string, int timeout_ms)
     if (!um_webhooks_is_enabled())
     {
         return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Синхронный путь (тест из UI) тоже не должен начинать TLS, если
+     * памяти заведомо не хватит: иначе min free heap падает почти в ноль. */
+    size_t free_heap = webhook_free_heap();
+    size_t largest = webhook_largest_block();
+    if (free_heap < UM_WEBHOOK_MIN_SEND_HEAP || largest < UM_WEBHOOK_MIN_SEND_BLOCK)
+    {
+        ESP_LOGW(TAG, "Skip sync webhook: low heap (%u free, %u largest)",
+                 (unsigned)free_heap, (unsigned)largest);
+        return ESP_ERR_NO_MEM;
     }
 
     char *url = um_webhooks_get_url();
