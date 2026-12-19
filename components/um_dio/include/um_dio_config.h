@@ -18,7 +18,7 @@ extern "C"
     {
         uint8_t config_index; // Индекс в конфигурации (1-6 для входов, 1-8 для выходов)
         uint8_t port_index;   // Физический порт на PCF8574 (1-8)
-        char label[32];       // Человеко-читаемое имя
+        char label[64];       // Человеко-читаемое имя (UTF-8)
         bool active;          // Активен ли канал
         int default_state;    // Состояние по умолчанию для выходов (0/1)
     } um_dio_config_item_t;

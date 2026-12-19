@@ -77,6 +77,10 @@ esp_err_t um_mdns_add_discovery(void);
 
 bool um_helpers_mdns_running(void);
 
+// Копирование строки в буфер с обрезкой по границе UTF-8.
+// Невалидные байты/последовательности пропускаются, результат всегда валидный UTF-8.
+void um_helpers_copy_utf8(char *dst, size_t dst_size, const char *src);
+
 // Максимальная длина title в байтах (UTF-8, около 32 кириллических символов)
 #define UM_TITLE_MAX_LEN 64
 

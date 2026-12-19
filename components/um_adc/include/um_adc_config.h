@@ -24,7 +24,7 @@ extern "C"
     typedef struct
     {
         uint8_t channel_id; /**< Channel ID (0 for CHANNEL_1, 1 for CHANNEL_2) */
-        char label[32];     /**< Human-readable label for the channel */
+        char label[64];     /**< Human-readable label for the channel */
         bool active;        /**< Whether channel is active */
         float scale_factor; /**< Scale factor for voltage conversion (optional) */
         float offset;       /**< Offset for voltage conversion (optional) */

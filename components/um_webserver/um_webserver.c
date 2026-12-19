@@ -2240,7 +2240,7 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
 
             um_ntc_channel_config_t ntc_config = {0}; // Сначала обнуляем
             ntc_config.channel_id = ntc_channel->valueint;
-            strlcpy(ntc_config.label, ntc_label->valuestring, sizeof(ntc_config.label));
+            um_helpers_copy_utf8(ntc_config.label, sizeof(ntc_config.label), ntc_label->valuestring);
             ntc_config.active = cJSON_IsTrue(ntc_active);
 
             double rounded_calibration = roundf(ntc_calibration_offset->valuedouble * 10.0f) / 10.0f;
@@ -2273,7 +2273,7 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
 
             um_adc_channel_config_t adc_config = {0}; // Сначала обнуляем
             adc_config.channel_id = adc_channel->valueint;
-            strlcpy(adc_config.label, adc_label->valuestring, sizeof(adc_config.label));
+            um_helpers_copy_utf8(adc_config.label, sizeof(adc_config.label), adc_label->valuestring);
             adc_config.active = cJSON_IsTrue(adc_active);
             adc_config.offset = adc_offset->valuedouble;
             um_adc_config_update(
@@ -2435,8 +2435,7 @@ static esp_err_t um_webserver_save_settings_handler(httpd_req_t *req, cJSON *inp
                 cJSON *ow_label = cJSON_GetObjectItem(values, "label");
                 if (cJSON_IsString(ow_label) && strlen(ow_label->valuestring) > 0)
                 {
-                    strncpy(ow_config.label, ow_label->valuestring, sizeof(ow_config.label) - 1);
-                    // ow_config.label[sizeof(ow_config.label) - 1] = '\0';
+                    um_helpers_copy_utf8(ow_config.label, sizeof(ow_config.label), ow_label->valuestring);
                 }
 
                 cJSON *ow_calibration = cJSON_GetObjectItem(values, "calibration");

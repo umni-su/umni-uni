@@ -6,6 +6,9 @@ dependencies:
   um_storage:
     path: ../um_storage
     version: "*"
+  um_helpers:
+    path: ../um_helpers
+    version: "*"
   espressif/ntc_driver: 
     version: "*"
   espressif/cjson:

@@ -5,6 +5,7 @@
 #include "um_dio_config.h"
 #include "um_storage.h"
 #include "um_capabilities.h"
+#include "um_helpers.h"
 #include <string.h>
 #include <esp_log.h>
 
@@ -128,7 +129,7 @@ esp_err_t um_dio_config_load(void)
                 cJSON *label = cJSON_GetObjectItem(item, "label");
                 if (cJSON_IsString(label))
                 {
-                    strncpy(input->label, label->valuestring, sizeof(input->label) - 1);
+                    um_helpers_copy_utf8(input->label, sizeof(input->label), label->valuestring);
                 }
 
                 cJSON *active = cJSON_GetObjectItem(item, "active");
@@ -156,7 +157,7 @@ esp_err_t um_dio_config_load(void)
                 cJSON *label = cJSON_GetObjectItem(item, "label");
                 if (cJSON_IsString(label))
                 {
-                    strncpy(output->label, label->valuestring, sizeof(output->label) - 1);
+                    um_helpers_copy_utf8(output->label, sizeof(output->label), label->valuestring);
                 }
 
                 cJSON *active = cJSON_GetObjectItem(item, "active");
@@ -297,7 +298,7 @@ esp_err_t um_dio_config_update_input(uint8_t config_index, const char *label, bo
 
     if (label != NULL)
     {
-        strncpy(input->label, label, sizeof(input->label) - 1);
+        um_helpers_copy_utf8(input->label, sizeof(input->label), label);
     }
 
     input->active = active;
@@ -323,7 +324,7 @@ esp_err_t um_dio_config_update_output(uint8_t config_index, const char *label, b
 
     if (label != NULL)
     {
-        strncpy(output->label, label, sizeof(output->label) - 1);
+        um_helpers_copy_utf8(output->label, sizeof(output->label), label);
     }
 
     output->active = active;

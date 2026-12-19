@@ -15,6 +15,9 @@ dependencies:
   um_capabilities:
     path: ../um_capabilities
     version: "*"
+  um_helpers:
+    path: ../um_helpers
+    version: "*"
 description: UMNI opencollectors component
 license: AGPL-3.0-only
 version: 1.0.0

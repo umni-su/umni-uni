@@ -11,6 +11,9 @@ dependencies:
   um_store:
     path: ../um_store
     version: "*"
+  um_helpers:
+    path: ../um_helpers
+    version: "*"
   esp-idf-lib/onewire: 
     version: "*"
     require: public

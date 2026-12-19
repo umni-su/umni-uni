@@ -645,6 +645,82 @@ static bool title_char_forbidden(unsigned char c)
            c == '"' || c == '\'' || c == '`' || c == '\\';
 }
 
+static size_t utf8_char_len(unsigned char c)
+{
+    if (c < 0x80)
+        return 1;
+    if (c >= 0xC2 && c <= 0xDF)
+        return 2;
+    if (c >= 0xE0 && c <= 0xEF)
+        return 3;
+    if (c >= 0xF0 && c <= 0xF4)
+        return 4;
+    return 0;
+}
+
+static bool utf8_sequence_valid(const unsigned char *p, size_t len)
+{
+    if (len == 3)
+    {
+        if (p[0] == 0xE0 && p[1] < 0xA0)
+            return false;
+        if (p[0] == 0xED && p[1] > 0x9F)
+            return false;
+    }
+    else if (len == 4)
+    {
+        if (p[0] == 0xF0 && p[1] < 0x90)
+            return false;
+        if (p[0] == 0xF4 && p[1] > 0x8F)
+            return false;
+    }
+    return true;
+}
+
+void um_helpers_copy_utf8(char *dst, size_t dst_size, const char *src)
+{
+    if (!dst || dst_size == 0)
+        return;
+    dst[0] = '\0';
+    if (!src)
+        return;
+
+    const unsigned char *p = (const unsigned char *)src;
+    size_t out = 0;
+    while (*p)
+    {
+        size_t seq = utf8_char_len(*p);
+        if (seq == 0)
+        {
+            p++;
+            continue;
+        }
+
+        bool valid = true;
+        for (size_t i = 1; i < seq; i++)
+        {
+            if (p[i] == '\0' || (p[i] & 0xC0) != 0x80)
+            {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid || !utf8_sequence_valid(p, seq))
+        {
+            p++;
+            continue;
+        }
+
+        if (out + seq >= dst_size)
+            break;
+
+        memcpy(dst + out, p, seq);
+        out += seq;
+        p += seq;
+    }
+    dst[out] = '\0';
+}
+
 // Обрезает неполный UTF-8 символ в конце строки длиной *n
 static void title_cut_partial_utf8(char *s, size_t *n)
 {

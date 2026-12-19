@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "um_ntc_config.h"
 #include "um_storage.h"
+#include "um_helpers.h"
 #include "base_config.h"
 
 static const char *TAG = "um_ntc_config";
@@ -110,7 +111,7 @@ esp_err_t um_ntc_config_load(void)
 
                 um_ntc_channel_config_t *config = &s_channel_configs[s_config_count];
                 config->channel_id = channel_id;
-                strncpy(config->label, label->valuestring, sizeof(config->label) - 1);
+                um_helpers_copy_utf8(config->label, sizeof(config->label), label->valuestring);
 
                 // Read optional fields
                 cJSON *active = cJSON_GetObjectItem(channel_item, "active");
@@ -231,7 +232,7 @@ esp_err_t um_ntc_config_update(uint8_t channel_id, const um_ntc_channel_config_t
         *existing_config = *config;
         existing_config->channel_id = channel_id; // Ensure ID is correct
         existing_config->calibration = config->calibration;
-        strncpy(existing_config->label, config->label, sizeof(existing_config->label) - 1);
+        um_helpers_copy_utf8(existing_config->label, sizeof(existing_config->label), config->label);
         ESP_LOGI(TAG, "Updated config for NTC channel %d, act: %d, cal: %0.1f", channel_id, existing_config->active, existing_config->calibration);
     }
     else
@@ -244,6 +245,7 @@ esp_err_t um_ntc_config_update(uint8_t channel_id, const um_ntc_channel_config_t
 
         s_channel_configs[s_config_count] = *config;
         s_channel_configs[s_config_count].channel_id = channel_id;
+        um_helpers_copy_utf8(s_channel_configs[s_config_count].label, sizeof(s_channel_configs[s_config_count].label), config->label);
         s_config_count++;
         ESP_LOGI(TAG, "Added new config for NTC channel %d", channel_id);
     }

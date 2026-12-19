@@ -16,8 +16,8 @@ extern "C"
     typedef struct
     {
         char serial[17];    // Серийный номер
-        char label[32];     // Человеко-читаемое имя
-        char location[32];  // Местоположение
+        char label[64];     // Человеко-читаемое имя (UTF-8)
+        char location[64];  // Местоположение (UTF-8)
         bool active;        // Активен ли датчик
         double calibration; // Калибровочное смещение
     } um_onewire_sensor_config_t;

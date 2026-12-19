@@ -4,6 +4,7 @@
 #include <math.h>
 #include "um_onewire_config.h"
 #include "um_storage.h"
+#include "um_helpers.h"
 #include <string.h>
 #include <esp_log.h>
 
@@ -75,13 +76,13 @@ esp_err_t um_onewire_config_load()
                 if (cJSON_IsString(sn) && cJSON_IsString(label))
                 {
                     strncpy(config->serial, sn->valuestring, sizeof(config->serial) - 1);
-                    strncpy(config->label, label->valuestring, sizeof(config->label) - 1);
+                    um_helpers_copy_utf8(config->label, sizeof(config->label), label->valuestring);
 
                     // Читаем опциональные поля
                     cJSON *location = cJSON_GetObjectItem(sensor_item, "location");
                     if (cJSON_IsString(location))
                     {
-                        strncpy(config->location, location->valuestring, sizeof(config->location) - 1);
+                        um_helpers_copy_utf8(config->location, sizeof(config->location), location->valuestring);
                     }
 
                     cJSON *active = cJSON_GetObjectItem(sensor_item, "active");
@@ -230,6 +231,8 @@ esp_err_t um_onewire_config_update(const char *serial, const um_onewire_sensor_c
         // Обновляем существующую конфигурацию
         *existing_config = *config;
         strncpy(existing_config->serial, serial, sizeof(existing_config->serial) - 1);
+        um_helpers_copy_utf8(existing_config->label, sizeof(existing_config->label), config->label);
+        um_helpers_copy_utf8(existing_config->location, sizeof(existing_config->location), config->location);
         existing_config->active = config->active;
         existing_config->calibration = config->calibration;
         ESP_LOGI(TAG, "Updated config for %s, act: %d, cal: %0.1f", serial, existing_config->active, existing_config->calibration);
@@ -244,6 +247,8 @@ esp_err_t um_onewire_config_update(const char *serial, const um_onewire_sensor_c
 
         sensor_configs[config_count] = *config;
         strncpy(sensor_configs[config_count].serial, serial, sizeof(sensor_configs[config_count].serial) - 1);
+        um_helpers_copy_utf8(sensor_configs[config_count].label, sizeof(sensor_configs[config_count].label), config->label);
+        um_helpers_copy_utf8(sensor_configs[config_count].location, sizeof(sensor_configs[config_count].location), config->location);
         config_count++;
         ESP_LOGI(TAG, "Added new config for %s", serial);
     }

@@ -5,6 +5,7 @@
 #include "um_opencollectors.h"
 #include "um_storage.h"
 #include "um_capabilities.h"
+#include "um_helpers.h"
 #include <string.h>
 #include <esp_log.h>
 #include "base_config.h"
@@ -92,7 +93,7 @@ esp_err_t um_oc_config_load(void)
                 cJSON *label = cJSON_GetObjectItem(item, "label");
                 if (cJSON_IsString(label))
                 {
-                    strncpy(cfg->label, label->valuestring, sizeof(cfg->label) - 1);
+                    um_helpers_copy_utf8(cfg->label, sizeof(cfg->label), label->valuestring);
                 }
 
                 cJSON *active = cJSON_GetObjectItem(item, "active");
@@ -162,7 +163,7 @@ esp_err_t um_oc_config_update_channel(uint8_t channel, const char *label, bool a
 
     if (label)
     {
-        strncpy(cfg->label, label, sizeof(cfg->label) - 1);
+        um_helpers_copy_utf8(cfg->label, sizeof(cfg->label), label);
     }
     cfg->active = active;
 

@@ -17,7 +17,7 @@ extern "C"
     typedef struct
     {
         uint8_t channel; // 0 или 1
-        char label[32];  // Имя канала
+        char label[64];  // Имя канала (UTF-8)
         bool active;     // Активен ли канал
     } um_oc_config_item_t;
 
