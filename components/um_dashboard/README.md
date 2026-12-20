@@ -119,9 +119,11 @@ Admin-HMAC). `um_trust_enforce()` по умолчанию запрещает pee
         "flame_on": {"value": true, "ro": true},
         "dhw_present": {"value": true, "ro": true},
         "is_fault": {"value": false, "ro": true},
+        "diagnostic": {"value": false, "ro": true},
         "fault_code": {"value": 0, "ro": true},
         "reset_available": {"value": true, "ro": true},
-        "reset_pending": {"value": false, "ro": true}
+        "reset_pending": {"value": false, "ro": true},
+        "reset_result": {"value": "none", "ro": true}
       }
     }
   }
@@ -134,8 +136,10 @@ Admin-HMAC). `um_trust_enforce()` по умолчанию запрещает pee
 
 Карточка `ot:panel` — одна плитка с четырьмя элементами: уставка CH, уставка
 DHW (скрывается при `dhw_present: false`), текущая температура носителя и
-переключатели CH/DHW. При `is_fault: true` показывается компактная строка с
-кодом ошибки и кнопкой сброса.
+переключатели CH/DHW. При `is_fault: true` показывается блок ошибки: код
+ошибки, OEM diagnostic code и активные ASF-флаги из объекта `faults`
+(поле `faults` дублируется в `fields` только при активной ошибке), а также
+кнопка сброса с учётом `reset_available`/`reset_pending` и `reset_result`.
 
 ### Установка значений
 

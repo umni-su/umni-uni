@@ -1111,9 +1111,10 @@ static esp_err_t um_webserver_opentherm_reset_handler(httpd_req_t *req, cJSON *i
         return err;
     }
 
-    /* Сброс выполняет задача OT (один обмен по шине). Ждём результат,
-     * чтобы ответ был понятен без дополнительного опроса /api/state. */
-    for (int i = 0; i < 60 && um_ot_get_data().reset_pending; i++)
+    /* Сброс выполняет задача OT (обмен по шине + чтение свежих ASF-флагов).
+     * Ждём результат до 5 секунд, чтобы ответ был понятен без
+     * дополнительного опроса /api/state. */
+    for (int i = 0; i < 100 && um_ot_get_data().reset_pending; i++)
     {
         vTaskDelay(pdMS_TO_TICKS(50));
     }

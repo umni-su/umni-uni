@@ -458,6 +458,10 @@ static void um_ot_refresh_faults(bool force)
         if (fault_logged)
             ESP_LOGI(TAG, "Fault cleared");
         fault_logged = false;
+        /* Детали ошибки из ID 5/115 больше не актуальны: без очистки
+         * fault_code оставался в JSON после снятия ошибки котлом. */
+        memset(&ot_data.asf_flags, 0, sizeof(ot_data.asf_flags));
+        ot_data.fault_code = 0;
         return;
     }
 

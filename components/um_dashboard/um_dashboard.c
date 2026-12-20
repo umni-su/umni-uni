@@ -786,9 +786,12 @@ static cJSON *ot_panel_state_item(cJSON *ot)
     panel_field(fields, "boiler_temperature", ot, true, "°C", NULL);
     panel_field(fields, "flame_on", ot, true, NULL, NULL);
     panel_field(fields, "is_fault", ot, true, NULL, NULL);
+    panel_field(fields, "diagnostic", ot, true, NULL, NULL);
     panel_field(fields, "fault_code", ot, true, NULL, NULL);
+    panel_field(fields, "faults", ot, true, NULL, NULL);
     panel_field(fields, "reset_available", ot, true, NULL, NULL);
     panel_field(fields, "reset_pending", ot, true, NULL, NULL);
+    panel_field(fields, "reset_result", ot, true, NULL, NULL);
 
     /* Наличие ГВС живёт в supported_features, а не в корне статуса. */
     cJSON *supported = cJSON_GetObjectItemCaseSensitive(ot, "supported_features");
